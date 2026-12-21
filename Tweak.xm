@@ -59,9 +59,40 @@ static void CCALog(NSString *format, ...) {
     fclose(file);
 }
 
+static NSString *const kCCAErrorSummaryPath = @"/var/mobile/Library/Logs/CCAster-errors.txt";
+
+// Every caught exception is counted by (where | name | reason) with memory addresses stripped.
+// Only the first occurrence of each distinct error goes to CCAster.log, and a short summary
+// (CCAster-errors.txt, at most 60 distinct errors, with counts) is rewritten for easy copy/paste.
 static void CCALogHookException(const char *where, NSException *exception) {
-    static NSUInteger reported = 0;
-    if (reported++ < 80) CCALog(@"caught %@ in %s: %@", exception.name, where, exception.reason);
+    static NSMutableDictionary<NSString *, NSNumber *> *counts = nil;
+    static NSMutableArray<NSString *> *order = nil;
+    static NSRegularExpression *addressPattern = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        counts = [NSMutableDictionary dictionary];
+        order = [NSMutableArray array];
+        addressPattern = [NSRegularExpression regularExpressionWithPattern:@"0x[0-9a-fA-F]+" options:0 error:nil];
+    });
+    NSString *reason = exception.reason ?: @"";
+    reason = [addressPattern stringByReplacingMatchesInString:reason options:0 range:NSMakeRange(0, reason.length) withTemplate:@"0x.."];
+    if (reason.length > 200) reason = [reason substringToIndex:200];
+    NSString *key = [NSString stringWithFormat:@"%s | %@ | %@", where, exception.name, reason];
+    @synchronized (counts) {
+        NSUInteger count = counts[key].unsignedIntegerValue + 1;
+        counts[key] = @(count);
+        BOOL isNew = count == 1;
+        if (isNew) {
+            if (order.count >= 60) return;
+            [order addObject:key];
+            CCALog(@"caught %@", key);
+        }
+        if (isNew || count == 10 || count == 100 || count == 1000) {
+            NSMutableString *summary = [NSMutableString stringWithFormat:@"CCAster caught-exception summary (%@)\n", [NSDate date]];
+            for (NSString *entry in order) [summary appendFormat:@"x%@  %@\n", counts[entry], entry];
+            [summary writeToFile:kCCAErrorSummaryPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
 }
 
 static NSInteger CCAMajorOSVersion(void) {
@@ -514,6 +545,21 @@ static void CCAInstallCrashDiagnostics(void) {
     }
     CCALog(@"crash diagnostics installed");
 }
+
+// Page the user was on when they tapped "Add a Control" (NSNotFound = none captured).
+static NSUInteger gCCAAddTargetPage = NSNotFound;
+
+#pragma mark Nil-safe associated objects / edit crumbs
+
+// objc_setAssociatedObject(nil, key, non-nil value) dereferences nil inside libobjc on iOS 12
+// (SIGSEGV -> SpringBoard crash -> Safe Mode). Never let a nil object through.
+static inline void CCASetAssociated(id object, const void *key, id value, objc_AssociationPolicy policy) {
+    if (!object) return;
+    objc_setAssociatedObject(object, key, value, policy);
+}
+
+// Only meaningful inside methods that have an `editing` argument.
+#define CCAEditCrumb(...) do { if (editing) CCALog(__VA_ARGS__); } while (0)
 
 #pragma mark Crash guard
 
@@ -1017,9 +1063,9 @@ static NSValue *CCAEnsureNativeScrollBaseline(UIViewController *overlay) {
     UIScrollView *scrollView = CCANativeScrollViewForOverlay(overlay);
     if (!scrollView) return nil;
     baseline = [NSValue valueWithCGPoint:scrollView.contentOffset];
-    objc_setAssociatedObject(overlay, kCCANativeScrollBaselineKey, baseline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(overlay, kCCANativeScrollBoundsOriginBaselineKey, [NSValue valueWithCGPoint:scrollView.bounds.origin], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(overlay, kCCANativeScrollContentInsetBaselineKey, [NSValue valueWithUIEdgeInsets:scrollView.contentInset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCANativeScrollBaselineKey, baseline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCANativeScrollBoundsOriginBaselineKey, [NSValue valueWithCGPoint:scrollView.bounds.origin], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCANativeScrollContentInsetBaselineKey, [NSValue valueWithUIEdgeInsets:scrollView.contentInset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return baseline;
 }
 
@@ -1110,7 +1156,7 @@ static void CCAClampNativeScrollViewForOverlay(UIViewController *overlay) {
         NSValue *boundsOriginValue = objc_getAssociatedObject(overlay, kCCANativeScrollBoundsOriginBaselineKey);
         CGPoint boundsOrigin = boundsOriginValue ? boundsOriginValue.CGPointValue : scrollView.bounds.origin;
         if (contentInset.top < 1.0 && boundsOrigin.y < -1.0) contentInset.top = -boundsOrigin.y;
-        objc_setAssociatedObject(overlay, kCCANativeScrollContentInsetBaselineKey, [NSValue valueWithUIEdgeInsets:contentInset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCANativeScrollContentInsetBaselineKey, [NSValue valueWithUIEdgeInsets:contentInset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     scrollView.contentInset = contentInset;
     scrollView.scrollIndicatorInsets = UIEdgeInsetsZero;
@@ -1118,7 +1164,7 @@ static void CCAClampNativeScrollViewForOverlay(UIViewController *overlay) {
     NSValue *boundsOriginValue = objc_getAssociatedObject(overlay, kCCANativeScrollBoundsOriginBaselineKey);
     CGPoint boundsOrigin = boundsOriginValue ? boundsOriginValue.CGPointValue : scrollView.bounds.origin;
     if (!boundsOriginValue) {
-        objc_setAssociatedObject(overlay, kCCANativeScrollBoundsOriginBaselineKey, [NSValue valueWithCGPoint:boundsOrigin], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCANativeScrollBoundsOriginBaselineKey, [NSValue valueWithCGPoint:boundsOrigin], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     CGRect bounds = scrollView.bounds;
     if (fabs(bounds.origin.x - boundsOrigin.x) > 0.25 || fabs(bounds.origin.y - boundsOrigin.y) > 0.25) {
@@ -1128,7 +1174,7 @@ static void CCAClampNativeScrollViewForOverlay(UIViewController *overlay) {
     NSValue *offsetValue = objc_getAssociatedObject(overlay, kCCANativeScrollBaselineKey);
     CGPoint offset = offsetValue ? offsetValue.CGPointValue : scrollView.contentOffset;
     if (!offsetValue) {
-        objc_setAssociatedObject(overlay, kCCANativeScrollBaselineKey, [NSValue valueWithCGPoint:offset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCANativeScrollBaselineKey, [NSValue valueWithCGPoint:offset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (fabs(scrollView.contentOffset.x - offset.x) > 0.25 || fabs(scrollView.contentOffset.y - offset.y) > 0.25) {
         [scrollView setContentOffset:offset animated:NO];
@@ -1212,13 +1258,13 @@ static CGFloat CCANativeScrollOpeningCompensation(UIViewController *overlay) {
     NSValue *baselineValue = objc_getAssociatedObject(overlay, kCCANativeScrollBoundsOriginBaselineKey);
     if (!scrollView || !baselineValue) return 0.0;
     if (gCCAControlCenterPresentationState != 1 && gCCAControlCenterPresentationState != 2) {
-        objc_setAssociatedObject(overlay, kCCANativeScrollOpeningCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCANativeScrollOpeningCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return 0.0;
     }
     CALayer *presentation = (CALayer *)scrollView.layer.presentationLayer;
     CGPoint visibleOrigin = presentation ? presentation.bounds.origin : scrollView.bounds.origin;
     CGFloat compensation = MIN(160.0, MAX(-160.0, visibleOrigin.y - baselineValue.CGPointValue.y));
-    objc_setAssociatedObject(overlay, kCCANativeScrollOpeningCompensationKey, @(compensation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCANativeScrollOpeningCompensationKey, @(compensation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return compensation;
 }
 
@@ -1228,7 +1274,7 @@ static void CCAStabilizeNativeScrollPresentationForOverlay(UIViewController *ove
     NSValue *baseValue = objc_getAssociatedObject(scrollView, kCCANativeScrollBaseSublayerTransformKey);
     if (!baseValue) {
         baseValue = [NSValue valueWithCATransform3D:scrollView.layer.sublayerTransform];
-        objc_setAssociatedObject(scrollView, kCCANativeScrollBaseSublayerTransformKey, baseValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(scrollView, kCCANativeScrollBaseSublayerTransformKey, baseValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     CATransform3D base = baseValue.CATransform3DValue;
     if (gCCAControlCenterPresentationState == 1) {
@@ -1259,7 +1305,7 @@ static void CCAFinishNativeScrollOpeningStabilization(UIViewController *overlay)
     UIView *duplicateHost = [overlay.view viewWithTag:kCCAOwnedDuplicateHostTag];
     NSValue *baseValue = objc_getAssociatedObject(scrollView, kCCANativeScrollBaseSublayerTransformKey);
     CATransform3D base = baseValue ? baseValue.CATransform3DValue : CATransform3DIdentity;
-    objc_setAssociatedObject(overlay, kCCANativeScrollOpeningCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCANativeScrollOpeningCompensationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     // State 2 means CCUI's bounds presentation has reached its resting value.
     // Drop the inverse correction's stale presentation tree immediately; a
@@ -1643,7 +1689,7 @@ static BOOL CCARectArraysNearlyEqual(NSArray<NSValue *> *a, NSArray<NSValue *> *
     if (!touch || touch.maximumPossibleForce <= 0.0) return;
     CGFloat pressure = touch.force / touch.maximumPossibleForce;
     if (pressure < 0.54 && touch.force < 2.0) return;
-    objc_setAssociatedObject(self, kCCAConnectivityForceFiredKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(self, kCCAConnectivityForceFiredKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CCASetConnectivityProxyPressed(self, NO);
     id coordinator = ((id (*)(id, SEL))objc_msgSend)(NSClassFromString(@"CCAsterCoordinator"), @selector(shared));
     SEL action = @selector(connectivityTileProxyForcePressed:);
@@ -1657,7 +1703,7 @@ static BOOL CCARectArraysNearlyEqual(NSArray<NSValue *> *a, NSArray<NSValue *> *
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     @try {
-    objc_setAssociatedObject(self, kCCAConnectivityForceFiredKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(self, kCCAConnectivityForceFiredKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [super touchesBegan:touches withEvent:event];
     [self cca_checkForceTouches:touches event:event];
 
@@ -1680,7 +1726,7 @@ static BOOL CCARectArraysNearlyEqual(NSArray<NSValue *> *a, NSArray<NSValue *> *
     @try {
     BOOL fired = [objc_getAssociatedObject(self, kCCAConnectivityForceFiredKey) boolValue];
     if (!fired) [super touchesEnded:touches withEvent:event];
-    objc_setAssociatedObject(self, kCCAConnectivityForceFiredKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(self, kCCAConnectivityForceFiredKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     } @catch (NSException *cca_exception) {
         CCALogHookException("-[CCAConnectivityForceButton touchesEnded:withEvent:]", cca_exception);
@@ -1690,7 +1736,7 @@ static BOOL CCARectArraysNearlyEqual(NSArray<NSValue *> *a, NSArray<NSValue *> *
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     @try {
     [super touchesCancelled:touches withEvent:event];
-    objc_setAssociatedObject(self, kCCAConnectivityForceFiredKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(self, kCCAConnectivityForceFiredKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     } @catch (NSException *cca_exception) {
         CCALogHookException("-[CCAConnectivityForceButton touchesCancelled:withEvent:]", cca_exception);
@@ -2617,13 +2663,13 @@ static void CCAUpdateSliderGlyphColor(UIView *slider, float value, BOOL animate)
 
     for (UIView *host in glyphHosts) {
         if (!objc_getAssociatedObject(host, kCCASliderGlyphOriginalTintKey)) {
-            objc_setAssociatedObject(host, kCCASliderGlyphOriginalTintKey, host.tintColor ?: UIColor.whiteColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(host, kCCASliderGlyphOriginalAlphaKey, @(host.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(host, kCCASliderGlyphOriginalHiddenKey, @(host.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(host, kCCASliderGlyphOriginalTintKey, host.tintColor ?: UIColor.whiteColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(host, kCCASliderGlyphOriginalAlphaKey, @(host.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(host, kCCASliderGlyphOriginalHiddenKey, @(host.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         UIImageView *imageView = [host isKindOfClass:[UIImageView class]] ? (UIImageView *)host : nil;
         if (imageView.image && (!previousState || !previousState.boolValue)) {
-            objc_setAssociatedObject(host, kCCASliderGlyphOriginalImageKey, imageView.image, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(host, kCCASliderGlyphOriginalImageKey, imageView.image, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         void (^changes)(void) = ^{
             host.tintColor = displayColor;
@@ -2666,8 +2712,8 @@ static void CCAUpdateSliderGlyphColor(UIView *slider, float value, BOOL animate)
         brightnessGlyph.alpha = 1.0;
         [brightnessGlyph setLevel:value color:displayColor animated:animate];
         [slider bringSubviewToFront:brightnessGlyph];
-        objc_setAssociatedObject(slider, kCCASliderGlyphSymbolStateKey, @"brightness.rays", OBJC_ASSOCIATION_COPY_NONATOMIC);
-        objc_setAssociatedObject(slider, kCCASliderGlyphColoredKey, @(colored), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(slider, kCCASliderGlyphSymbolStateKey, @"brightness.rays", OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(slider, kCCASliderGlyphColoredKey, @(colored), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
 
@@ -2782,11 +2828,11 @@ static void CCAUpdateSliderGlyphColor(UIView *slider, float value, BOOL animate)
             colorGlyph.alpha = 1.0;
             colorGlyph.transform = CGAffineTransformIdentity;
         }
-        objc_setAssociatedObject(slider, kCCASliderGlyphSymbolStateKey, symbolState, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(slider, kCCASliderGlyphSymbolStateKey, symbolState, OBJC_ASSOCIATION_COPY_NONATOMIC);
     } else if (colorGlyph) {
         colorGlyph.alpha = 0.0;
     }
-    objc_setAssociatedObject(slider, kCCASliderGlyphColoredKey, @(colored), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(slider, kCCASliderGlyphColoredKey, @(colored), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static void CCAUpdateSliderOverscroll(UIView *slider, UIPanGestureRecognizer *gesture) {
@@ -2805,18 +2851,18 @@ static void CCAUpdateSliderOverscroll(UIView *slider, UIPanGestureRecognizer *ge
         }
         if (!target) target = slider;
         [target.layer removeAllAnimations];
-        objc_setAssociatedObject(slider,
+        CCASetAssociated(slider,
                                  kCCASliderOverscrollTargetKey,
                                  [NSValue valueWithNonretainedObject:target],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(slider,
+        CCASetAssociated(slider,
                                  kCCASliderOverscrollBaseTransformKey,
                                  [NSValue valueWithCGAffineTransform:target.transform],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         float value = [slider respondsToSelector:@selector(value)] ?
             ((float (*)(id, SEL))objc_msgSend)((id)slider, @selector(value)) : 0.0f;
-        objc_setAssociatedObject(slider, kCCASliderOverscrollStartValueKey, @(value), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(slider, kCCASliderOverscrollAmountKey, @0.0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(slider, kCCASliderOverscrollStartValueKey, @(value), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(slider, kCCASliderOverscrollAmountKey, @0.0, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     NSValue *baseValue = objc_getAssociatedObject(slider, kCCASliderOverscrollBaseTransformKey);
@@ -2839,10 +2885,10 @@ static void CCAUpdateSliderOverscroll(UIView *slider, UIPanGestureRecognizer *ge
                          animations:^{ target.transform = baseTransform; }
                          completion:^(__unused BOOL finished) {
     @try {
-            objc_setAssociatedObject(slider, kCCASliderOverscrollBaseTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(slider, kCCASliderOverscrollStartValueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(slider, kCCASliderOverscrollAmountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(slider, kCCASliderOverscrollTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(slider, kCCASliderOverscrollBaseTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(slider, kCCASliderOverscrollStartValueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(slider, kCCASliderOverscrollAmountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(slider, kCCASliderOverscrollTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         
     } @catch (NSException *cca_block_exception) { CCALogHookException("async block", cca_block_exception); }
 }];
@@ -2869,7 +2915,7 @@ static void CCAUpdateSliderOverscroll(UIView *slider, UIPanGestureRecognizer *ge
     CGAffineTransform transformed = CGAffineTransformTranslate(baseTransform, 0.0, travelY);
     transformed = CGAffineTransformScale(transformed, scaleX, scaleY);
     [UIView performWithoutAnimation:^{ target.transform = transformed; }];
-    objc_setAssociatedObject(slider, kCCASliderOverscrollAmountKey, @(resisted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(slider, kCCASliderOverscrollAmountKey, @(resisted), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static NSArray<UIViewController *> *CCACollectModuleControllers(UIViewController *root) {
@@ -2915,7 +2961,7 @@ static void CCAApplyExpansionPageGeometrySync(UIViewController *overlay) {
     ((void (*)(id, SEL, id))objc_msgSend)(coordinator, NSSelectorFromString(@"capturePresentationStateForView:"), collection.view);
     CGAffineTransform currentTransform = collection.view.transform;
     CATransform3D currentSublayerTransform = collection.view.layer.sublayerTransform;
-    objc_setAssociatedObject(collection.view, kCCAExpansionCollectionLayerPositionKey,
+    CCASetAssociated(collection.view, kCCAExpansionCollectionLayerPositionKey,
                              [NSValue valueWithCGPoint:collection.view.layer.position], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CGAffineTransform base = [objc_getAssociatedObject(collection.view, kCCAOriginalTransformKey) CGAffineTransformValue];
     CATransform3D sublayerBase = [objc_getAssociatedObject(collection.view, kCCAOriginalSublayerTransformKey) CATransform3DValue];
@@ -2926,7 +2972,7 @@ static void CCAApplyExpansionPageGeometrySync(UIViewController *overlay) {
         @"transform": [NSValue valueWithCGAffineTransform:currentTransform],
         @"sublayerTransform": [NSValue valueWithCATransform3D:currentSublayerTransform],
     };
-    objc_setAssociatedObject(overlay, kCCAExpansionPageGeometrySyncKey, record, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCAExpansionPageGeometrySyncKey, record, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [UIView performWithoutAnimation:^{
         [collection.view.layer removeAnimationForKey:@"CCAsterPageStackSlide"];
         collection.view.transform = CGAffineTransformTranslate(base, 0.0, editOffset + pageOffset);
@@ -2937,7 +2983,7 @@ static void CCAApplyExpansionPageGeometrySync(UIViewController *overlay) {
 static void CCARestoreExpansionPageGeometrySync(UIViewController *overlay) {
     NSDictionary *record = objc_getAssociatedObject(overlay, kCCAExpansionPageGeometrySyncKey);
     if (!record) return;
-    objc_setAssociatedObject(overlay, kCCAExpansionPageGeometrySyncKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCAExpansionPageGeometrySyncKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIView *collectionView = record[@"collection"];
     if (![collectionView isKindOfClass:[UIView class]]) return;
     NSValue *transformValue = record[@"transform"];
@@ -2978,7 +3024,7 @@ static void CCAReassertExpansionPageGeometry(UIViewController *overlay) {
 static void CCAHoldExpansionPageGeometryDuringDismissal(UIViewController *overlay) {
     if (!overlay || gCCACurrentPage == 0) return;
     id token = [NSObject new];
-    objc_setAssociatedObject(overlay, kCCAExpansionGeometryHoldTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCAExpansionGeometryHoldTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (NSUInteger frame = 0; frame <= 42; frame++) {
         NSTimeInterval delay = (NSTimeInterval)frame / 60.0;
         CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), ^{
@@ -3992,7 +4038,7 @@ static void CCAConfigureOddResizedModuleLayout(UIViewController *module) {
         }
         NSNumber *previousSelected = objc_getAssociatedObject(module.view, kCCAConnectivitySelectedStateKey);
         BOOL animateState = previousSelected && previousSelected.boolValue != selected;
-        objc_setAssociatedObject(module.view, kCCAConnectivitySelectedStateKey, @(selected), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(module.view, kCCAConnectivitySelectedStateKey, @(selected), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CCAApplyOwnedCompactPresentationState(oddPresentation, selected, active, CCAConnectivityAccentColorForIdentifier(identifier), animateState);
         CCAApplyOwnedCompactPresentationAvailability(oddPresentation, available);
         CCASetConnectivitySelectedSurface(module, selected, available, animateState);
@@ -4016,9 +4062,9 @@ static void CCAConfigureOddResizedModuleLayout(UIViewController *module) {
         proxy.frame = module.view.bounds;
         proxy.hidden = gEditModeActive || gCCAExpandedModuleOpen;
         proxy.enabled = !gEditModeActive && !gCCAExpandedModuleOpen;
-        objc_setAssociatedObject(proxy, kCCAConnectivityForwardControlKey, nativeControl, OBJC_ASSOCIATION_ASSIGN);
-        objc_setAssociatedObject(proxy, kCCAConnectivityIdentifierKey, identifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        objc_setAssociatedObject(proxy, @selector(connectivityTileProxyTapped:), @(available), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(proxy, kCCAConnectivityForwardControlKey, nativeControl, OBJC_ASSOCIATION_ASSIGN);
+        CCASetAssociated(proxy, kCCAConnectivityIdentifierKey, identifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(proxy, @selector(connectivityTileProxyTapped:), @(available), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [module.view bringSubviewToFront:proxy];
     } else if (isTextSize) {
         if (expandedNow) {
@@ -4090,8 +4136,8 @@ static void CCABeginResizeGlyphHandoff(UIView *moduleView, UIView *buttonView, U
     if (!handoff.subviews.count) return;
 
     [stableHost addSubview:handoff];
-    objc_setAssociatedObject(moduleView, kCCAResizeGlyphHandoffViewKey, handoff, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(moduleView, kCCAResizeGlyphHandoffHostsKey, hostStates, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(moduleView, kCCAResizeGlyphHandoffViewKey, handoff, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(moduleView, kCCAResizeGlyphHandoffHostsKey, hostStates, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [UIView performWithoutAnimation:^{
         for (NSDictionary *state in hostStates) ((UIView *)state[@"view"]).hidden = YES;
     }];
@@ -4105,8 +4151,8 @@ static void CCAEndResizeGlyphHandoff(UIView *moduleView) {
         for (NSDictionary *state in hostStates) ((UIView *)state[@"view"]).hidden = [state[@"hidden"] boolValue];
         [handoff removeFromSuperview];
     }];
-    objc_setAssociatedObject(moduleView, kCCAResizeGlyphHandoffViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(moduleView, kCCAResizeGlyphHandoffHostsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(moduleView, kCCAResizeGlyphHandoffViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(moduleView, kCCAResizeGlyphHandoffHostsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static BOOL CCALogicalRectsOverlap(CCUILayoutRect a, CCUILayoutRect b) {
@@ -4156,6 +4202,17 @@ static BOOL CCAFindPagedSlot(NSString *identifier, CCUILayoutSize size, NSUInteg
         }
     }
     return NO;
+}
+
+static NSString *CCALayoutSummary(NSDictionary<NSString *, NSValue *> *layout) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *identifier in [layout.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        CCUILayoutRect rect = {};
+        [layout[identifier] getValue:&rect];
+        NSString *shortName = [[identifier componentsSeparatedByString:@"."] lastObject] ?: identifier;
+        [parts addObject:[NSString stringWithFormat:@"%@=(%lu,%lu %lux%lu)", shortName, (unsigned long)rect.origin.x, (unsigned long)rect.origin.y, (unsigned long)rect.size.width, (unsigned long)rect.size.height]];
+    }
+    return [parts componentsJoinedByString:@" "];
 }
 
 static NSUInteger CCAPageForRect(CCUILayoutRect rect) {
@@ -4510,7 +4567,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     host.userInteractionEnabled = !shouldHide;
     if (!shouldHide && host.superview) [host.superview bringSubviewToFront:host];
     NSObject *token = [NSObject new];
-    objc_setAssociatedObject(host, kCCAQuickAccessAnimationTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(host, kCCAQuickAccessAnimationTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIView *dismissalProxy = [overlay.view viewWithTag:kCCAQuickAccessDismissalProxyTag];
     if (!shouldHide && dismissalProxy && CCAExpandedChromeRevealActive()) {
         [UIView performWithoutAnimation:^{
@@ -4756,8 +4813,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             [container addSubview:presentation];
             [presentation addSubview:duplicate.view];
             [host addSubview:container];
-            objc_setAssociatedObject(duplicate, kCCAOwnedDuplicateContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(duplicate, kCCAOwnedDuplicatePresentationKey, presentation, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(duplicate, kCCAOwnedDuplicateContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(duplicate, kCCAOwnedDuplicatePresentationKey, presentation, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [duplicate didMoveToParentViewController:overlay];
             existing[identifier] = duplicate;
             createdDuplicate = YES;
@@ -4776,8 +4833,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                 presentation.clipsToBounds = NO;
                 [container addSubview:presentation];
                 [presentation addSubview:duplicate.view];
-                objc_setAssociatedObject(duplicate, kCCAOwnedDuplicateContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(duplicate, kCCAOwnedDuplicatePresentationKey, presentation, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(duplicate, kCCAOwnedDuplicateContainerKey, container, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(duplicate, kCCAOwnedDuplicatePresentationKey, presentation, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             if (container.superview != host) {
                 [container removeFromSuperview];
@@ -5135,7 +5192,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         // compositor-only page clip and does not invalidate module layout.
         BOOL activeDragSource = CCAIsActiveDragModuleIdentifier(identifier);
         BOOL pageHidden = (!pageVisible && !(gCCADragInProgress && module.view == gCCAActiveDragModuleView)) || activeDragSource;
-        objc_setAssociatedObject(module.view, kCCAPageHiddenKey, @(pageHidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(module.view, kCCAPageHiddenKey, @(pageHidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         module.view.layer.opacity = pageHidden ? 0.0f : 1.0f;
@@ -5436,7 +5493,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         UIButton *remove = objc_getAssociatedObject(module.view, kCCARemoveButtonKey);
         UIButton *resize = objc_getAssociatedObject(module.view, kCCAResizeButtonKey);
 
-        objc_setAssociatedObject(module.view, kCCAPageHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(module.view, kCCAPageHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (gEditModeActive) {
             border.hidden = selected ? !gModuleBordersEnabled : NO;
             remove.hidden = gCCAEditChromeSuppressedForPaging || (selected ? !gRemovalButtonsEnabled : NO);
@@ -5575,7 +5632,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     };
     if (animated) {
         id token = [NSObject new];
-        objc_setAssociatedObject(overlay, kCCAPageAnimationTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCAPageAnimationTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSTimeInterval duration = 0.52;
         CATransform3D fromSublayerTransform = (gEditModeActive && gCCAPagerTransitionActive) ?
             collection.view.layer.sublayerTransform :
@@ -5699,7 +5756,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     }];
 
     id token = [NSObject new];
-    objc_setAssociatedObject(overlay, kCCAPageAnimationTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCAPageAnimationTokenKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * NSEC_PER_SEC)), ^{
         if (objc_getAssociatedObject(overlay, kCCAPageAnimationTokenKey) != token) return;
         for (CALayer *layer in layers) {
@@ -5834,10 +5891,10 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     UIViewController *collection = [self moduleCollectionControllerInOverlay:overlay];
     [self capturePresentationStateForView:collection.view];
     if (collection.view) {
-        objc_setAssociatedObject(collection.view, kCCAScrubCollectionBoundsKey,
+        CCASetAssociated(collection.view, kCCAScrubCollectionBoundsKey,
                                  [NSValue valueWithCGRect:collection.view.layer.bounds],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(collection.view, kCCAScrubCollectionPositionKey,
+        CCASetAssociated(collection.view, kCCAScrubCollectionPositionKey,
                                  [NSValue valueWithCGPoint:collection.view.layer.position],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -5850,7 +5907,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             if ([seenWrappers containsObject:key]) continue;
             [seenWrappers addObject:key];
             [wrapper.layer removeAllAnimations];
-            objc_setAssociatedObject(wrapper,
+            CCASetAssociated(wrapper,
                                      kCCAEditScrubWrapperBaseTransformKey,
                                      [NSValue valueWithCGAffineTransform:wrapper.transform],
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -5967,7 +6024,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             NSValue *baseValue = objc_getAssociatedObject(wrapper, kCCAEditScrubWrapperBaseTransformKey);
             if (!baseValue) {
                 baseValue = [NSValue valueWithCGAffineTransform:wrapper.transform];
-                objc_setAssociatedObject(wrapper, kCCAEditScrubWrapperBaseTransformKey, baseValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(wrapper, kCCAEditScrubWrapperBaseTransformKey, baseValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             CGAffineTransform baseWrapper = baseValue.CGAffineTransformValue;
             wrapper.transform = CGAffineTransformTranslate(baseWrapper,
@@ -6089,7 +6146,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             [seenWrappers addObject:key];
             NSValue *baseValue = objc_getAssociatedObject(wrapper, kCCAEditScrubWrapperBaseTransformKey);
             if (baseValue) wrapper.transform = baseValue.CGAffineTransformValue;
-            if (clearBaseline) objc_setAssociatedObject(wrapper, kCCAEditScrubWrapperBaseTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (clearBaseline) CCASetAssociated(wrapper, kCCAEditScrubWrapperBaseTransformKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     };
     if (gEditModeActive) {
@@ -6121,14 +6178,14 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         }
         gCCAPagerScrubbingActive = NO;
         gCCAPagerTransitionActive = NO;
-        objc_setAssociatedObject(collection.view, kCCAScrubCollectionBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(collection.view, kCCAScrubCollectionPositionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(collection.view, kCCAScrubCollectionBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(collection.view, kCCAScrubCollectionPositionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CCAReassertNativeScrollClampForOverlay(overlay);
         gCCAPagerViscousProgress = (CGFloat)target;
         gCCAPagerFilteredVelocity = 0.0;
         gCCAPagerLastSampleTime = 0.0;
         UIView *host = [overlay.view viewWithTag:kCCAPageIndicatorHostTag];
-        objc_setAssociatedObject(host, kCCAPageIndicatorDraggingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(host, kCCAPageIndicatorDraggingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [self applyPageTransformToOverlay:overlay animated:NO];
         [self updatePagedModuleVisibilityForOverlay:overlay showAdjacent:NO];
         [self updatePageIndicatorsForOverlay:overlay];
@@ -6163,8 +6220,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     CGFloat step = gCCAPagerScrubbingActive ? kCCAPageIndicatorScrubStep : kCCAPageIndicatorRestStep;
     CGFloat progress = CCAPageProgressForScrubY(location.y, step, gCCAPageCount);
     if (gesture.state == UIGestureRecognizerStateBegan) {
-        objc_setAssociatedObject(host, kCCAPageIndicatorDraggingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAPagerStartPageKey, @(gCCACurrentPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(host, kCCAPageIndicatorDraggingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerStartPageKey, @(gCCACurrentPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [self beginInteractivePageTransitionForOverlay:overlay startPage:gCCACurrentPage];
         location = [gesture locationInView:host];
         progress = CCAPageProgressForScrubY(location.y, kCCAPageIndicatorScrubStep, gCCAPageCount);
@@ -6174,7 +6231,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     } else if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled || gesture.state == UIGestureRecognizerStateFailed) {
         NSUInteger startPage = [objc_getAssociatedObject(gesture, kCCAPagerStartPageKey) unsignedIntegerValue];
         NSUInteger target = gesture.state == UIGestureRecognizerStateEnded ? (NSUInteger)llround(MIN((CGFloat)gCCAPageCount - 1.0, MAX(0.0, progress))) : startPage;
-        objc_setAssociatedObject(gesture, kCCAPagerStartPageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerStartPageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [self finishInteractivePageTransitionForOverlay:overlay targetPage:target];
     }
 
@@ -6502,14 +6559,14 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         indicatorPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pageIndicatorPanned:)];
         indicatorPan.maximumNumberOfTouches = 1;
         indicatorPan.cancelsTouchesInView = YES;
-        objc_setAssociatedObject(indicatorPan, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(host, kCCAPageIndicatorPanKey, indicatorPan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(indicatorPan, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(host, kCCAPageIndicatorPanKey, indicatorPan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [host addGestureRecognizer:indicatorPan];
     }
     indicatorPan.enabled = gPagingEnabled;
     host.userInteractionEnabled = gPagingEnabled;
     if (!gPagingEnabled) {
-        objc_setAssociatedObject(host, kCCAPageIndicatorDraggingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(host, kCCAPageIndicatorDraggingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [host.layer removeAllAnimations];
         host.hidden = YES;
         host.alpha = 0.0;
@@ -6545,10 +6602,10 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         [button addTarget:self action:@selector(pageIndicatorTouchDown:) forControlEvents:UIControlEventTouchDown];
         [button addTarget:self action:@selector(pageIndicatorTapped:) forControlEvents:UIControlEventTouchUpInside];
         [button addTarget:self action:@selector(pageIndicatorTapped:) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-        objc_setAssociatedObject(button, @selector(pageIndicatorTapped:), @(page), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(button, @selector(pageIndicatorTapped:), @(page), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [host addSubview:button];
     }
-    objc_setAssociatedObject(host, kCCAPageIndicatorCountKey, @(gCCAPageCount), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(host, kCCAPageIndicatorCountKey, @(gCCAPageCount), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     CGFloat itemHeight = gCCAPagerScrubbingActive ? kCCAPageIndicatorScrubStep : kCCAPageIndicatorRestStep;
     CGFloat hostHeight = itemHeight * gCCAPageCount;
     CGFloat hostWidth = gCCAPagerScrubbingActive ? kCCAPageIndicatorScrubHostWidth : kCCAPageIndicatorRestHostWidth;
@@ -6569,7 +6626,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             button.alpha = selected ? 1.0 : 0.72;
             button.tintColor = selected ? UIColor.whiteColor : [UIColor colorWithWhite:0.12 alpha:0.88];
             button.transform = CGAffineTransformIdentity;
-            objc_setAssociatedObject(button, @selector(pageIndicatorTapped:), @(page), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(button, @selector(pageIndicatorTapped:), @(page), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }];
     };
     if (countChanged && host.window) {
@@ -6605,7 +6662,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         gCCAPagerTransitionActive = YES;
         if (gEditModeActive) [self setEditControlsSuppressedForPaging:YES overlay:overlay animated:YES];
         [self updateTopFadeForOverlay:overlay presentationAlpha:1.0];
-        objc_setAssociatedObject(gesture, kCCAPagerStartPageKey, @(gCCACurrentPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerStartPageKey, @(gCCACurrentPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         gCCAPagerInteractiveTranslation = 0.0;
         gCCAPagerHeldScale = 1.0;
         gCCAPagerHeldAlphaFactor = 1.0;
@@ -6614,8 +6671,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         NSValue *nativeBaseline = CCAEnsureNativeScrollBaseline(overlay);
         if (nativeScrollView && nativeBaseline) {
             CCAClampNativeScrollViewForOverlay(overlay);
-            objc_setAssociatedObject(gesture, kCCAPagerNativeScrollViewKey, nativeScrollView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(gesture, kCCAPagerNativeOffsetKey, nativeBaseline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCAPagerNativeScrollViewKey, nativeScrollView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCAPagerNativeOffsetKey, nativeBaseline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         NSMutableArray<UIGestureRecognizer *> *suppressed = [NSMutableArray array];
         NSMutableArray<UIView *> *viewQueue = [NSMutableArray arrayWithObject:overlay.view];
@@ -6631,7 +6688,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             }
             [viewQueue addObjectsFromArray:view.subviews];
         }
-        objc_setAssociatedObject(gesture, kCCAPagerSuppressedGesturesKey, suppressed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerSuppressedGesturesKey, suppressed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
     NSUInteger startPage = [objc_getAssociatedObject(gesture, kCCAPagerStartPageKey) unsignedIntegerValue];
@@ -6754,10 +6811,10 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                 });
             }
         }
-        objc_setAssociatedObject(gesture, kCCAPagerStartPageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAPagerSuppressedGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAPagerNativeScrollViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAPagerNativeOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerStartPageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerSuppressedGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerNativeScrollViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAPagerNativeOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     } @catch (NSException *cca_exception) {
@@ -6786,15 +6843,15 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         pager.maximumNumberOfTouches = 1;
         pager.cancelsTouchesInView = NO;
         pager.delegate = self;
-        objc_setAssociatedObject(pager, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(pager, kCCAPagerGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(pager, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(pager, kCCAPagerGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [overlay.view addGestureRecognizer:pager];
     }
     for (UIGestureRecognizer *gesture in overlay.view.gestureRecognizers) {
         if (![objc_getAssociatedObject(gesture, @selector(modulePanned:)) isEqual:@"overlayPan"]) continue;
         if (objc_getAssociatedObject(pager, kCCAPagerModulePanDependencyKey) != gesture) {
             [pager requireGestureRecognizerToFail:gesture];
-            objc_setAssociatedObject(pager, kCCAPagerModulePanDependencyKey, gesture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(pager, kCCAPagerModulePanDependencyKey, gesture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         break;
     }
@@ -6843,8 +6900,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         UILongPressGestureRecognizer *blankHold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(blankHeld:)];
         blankHold.minimumPressDuration = 0.55;
         blankHold.delegate = self;
-        objc_setAssociatedObject(blankHold, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(blankHold, @selector(blankHeld:), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(blankHold, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(blankHold, @selector(blankHeld:), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [controller.view addGestureRecognizer:blankHold];
     }
     // Tapping blank space (outside modules / vacant grid cells) exits edit
@@ -6852,14 +6909,14 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     UITapGestureRecognizer *editExitTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(editExitTapped:)];
     editExitTap.cancelsTouchesInView = NO;
     editExitTap.delegate = self;
-    objc_setAssociatedObject(editExitTap, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(editExitTap, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [controller.view addGestureRecognizer:editExitTap];
     UIPanGestureRecognizer *editDismissPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(editDismissPanned:)];
     editDismissPan.maximumNumberOfTouches = 1;
     editDismissPan.cancelsTouchesInView = YES;
     editDismissPan.delegate = self;
-    objc_setAssociatedObject(editDismissPan, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(editDismissPan, kCCAEditDismissPanKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(editDismissPan, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(editDismissPan, kCCAEditDismissPanKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [controller.view addGestureRecognizer:editDismissPan];
     UILongPressGestureRecognizer *modulePan = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(modulePanned:)];
     modulePan.minimumPressDuration = 0.01;
@@ -6868,8 +6925,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     modulePan.delaysTouchesBegan = NO;
     modulePan.delaysTouchesEnded = NO;
     modulePan.delegate = self;
-    objc_setAssociatedObject(modulePan, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(modulePan, @selector(modulePanned:), @"overlayPan", OBJC_ASSOCIATION_COPY_NONATOMIC);
+    CCASetAssociated(modulePan, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(modulePan, @selector(modulePanned:), @"overlayPan", OBJC_ASSOCIATION_COPY_NONATOMIC);
     [controller.view addGestureRecognizer:modulePan];
     [editExitTap requireGestureRecognizerToFail:modulePan];
     [gOverlayControllers addObject:controller];
@@ -7528,6 +7585,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     CCADispatchAsyncMain(^{
         sender.enabled = YES;
         if (!gEnabled || !gEditModeActive || overlay.presentedViewController) return;
+        gCCAAddTargetPage = gPagingEnabled ? CCADerivedVisiblePageForOverlay(overlay) : 0;
+        CCALog(@"add control: target page %lu (current %lu)", (unsigned long)gCCAAddTargetPage, (unsigned long)gCCACurrentPage);
         CCAAddControlSheetViewController *sheet = [CCAAddControlSheetViewController new];
         sheet.catalog = [self availableControlCatalog];
         // UISheetPresentationController is iOS 15+. On iOS 12 a page sheet is
@@ -7742,7 +7801,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         view.hidden = NO;
         view.alpha = 1.0;
         view.layer.opacity = 1.0;
-        if (pageHidden) objc_setAssociatedObject(view, kCCAPageHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (pageHidden) CCASetAssociated(view, kCCAPageHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     };
     captureView(moduleView.superview);
     captureView(moduleView);
@@ -7764,7 +7823,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         view.alpha = [record[@"alpha"] doubleValue];
         view.layer.opacity = [record[@"opacity"] floatValue];
         id pageHidden = record[@"pageHidden"];
-        objc_setAssociatedObject(view, kCCAPageHiddenKey, pageHidden == NSNull.null ? nil : pageHidden, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(view, kCCAPageHiddenKey, pageHidden == NSNull.null ? nil : pageHidden, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     } @catch (NSException *cca_exception) {
@@ -7983,9 +8042,9 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                 if (moduleContent) {
                     // Keep the module, controller, and context alive for the
                     // preview's lifetime.
-                    objc_setAssociatedObject(container, kCCAAddSheetModuleKey, module, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(container, kCCAAddSheetControllerKey, contentController, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(container, kCCAAddSheetContextKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(container, kCCAAddSheetModuleKey, module, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(container, kCCAAddSheetControllerKey, contentController, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(container, kCCAAddSheetContextKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     moduleContent.frame = container.bounds;
                     moduleContent.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
                     moduleContent.userInteractionEnabled = NO;
@@ -8068,7 +8127,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         if (customSize.count >= 2) rect.size = (CCUILayoutSize){customSize[0].unsignedIntegerValue, customSize[1].unsignedIntegerValue};
         layout[existing] = [NSValue value:&rect withObjCType:@encode(CCUILayoutRect)];
     }
-    NSUInteger startPage = overlay ? CCADerivedVisiblePageForOverlay(overlay) : MIN(gCCACurrentPage, kCCAMaxPages - 1);
+    NSUInteger startPage = gCCAAddTargetPage != NSNotFound ? gCCAAddTargetPage : (overlay ? CCADerivedVisiblePageForOverlay(overlay) : MIN(gCCACurrentPage, kCCAMaxPages - 1));
+    gCCAAddTargetPage = NSNotFound;
     CCUILayoutPoint destination = {0, 0};
     if (!CCAGuaranteedPagedSlot(duplicateIdentifier, size, startPage, layout, &destination)) return NO;
 
@@ -8128,8 +8188,10 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     // Prefer the page the user is visibly editing. If it is full, the paged
     // allocator spills forward or opens a fresh page instead of silently
     // routing new controls through stale pager state.
-    NSUInteger startPage = CCADerivedVisiblePageForOverlay(overlay);
+    NSUInteger startPage = gCCAAddTargetPage != NSNotFound ? gCCAAddTargetPage : CCADerivedVisiblePageForOverlay(overlay);
+    gCCAAddTargetPage = NSNotFound;
     BOOL found = CCAGuaranteedPagedSlot(identifier, size, startPage, layout, &destination);
+    CCALog(@"add control %@ size=%lux%lu startPage=%lu found=%d dest=(%lu,%lu) layout: %@", identifier, (unsigned long)size.width, (unsigned long)size.height, (unsigned long)startPage, (int)found, (unsigned long)destination.x, (unsigned long)destination.y, CCALayoutSummary(layout));
     if (!found) return NO;
 
     [gCCACustomSizes removeObjectForKey:identifier];
@@ -8273,9 +8335,9 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         [border removeFromSuperview];
         [sender removeFromSuperview];
         [resizeButton removeFromSuperview];
-        objc_setAssociatedObject(moduleView, @selector(applyEditingToModule:editing:), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(moduleView, kCCARemoveButtonKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(moduleView, kCCAResizeButtonKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(moduleView, @selector(applyEditingToModule:editing:), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(moduleView, kCCARemoveButtonKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(moduleView, kCCAResizeButtonKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [self saveEnabledModuleIdentifiers:updated];
         [self resettleAfterCollectionRebuild];
     
@@ -8407,7 +8469,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 - (void)legacyTransitionResizedPresentation:(UIView *)presentation appearing:(BOOL)appearing completion:(void (^)(void))completion {
     @try {
     if (!presentation) { if (completion) completion(); return; }
-    objc_setAssociatedObject(presentation, kCCAResizePresentationTransitionKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(presentation, kCCAResizePresentationTransitionKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [presentation.layer removeAnimationForKey:@"CCAsterLabelBlurRadius"];
     CGFloat startRadius = appearing ? 7.0 : 0.0;
     CGFloat endRadius = appearing ? 0.0 : 7.0;
@@ -8430,7 +8492,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         } completion:^(__unused BOOL finished) {
     @try {
             presentation.layer.filters = nil;
-            objc_setAssociatedObject(presentation, kCCAResizePresentationTransitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(presentation, kCCAResizePresentationTransitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (completion) completion();
         
     } @catch (NSException *cca_block_exception) { CCALogHookException("async block", cca_block_exception); }
@@ -8509,7 +8571,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     (void)outgoingImage;
     (void)outgoingFrame;
     NSObject *token = [NSObject new];
-    objc_setAssociatedObject(presentation, kCCAResizePresentationTransitionKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(presentation, kCCAResizePresentationTransitionKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (UIView *view in [presentation.superview.subviews copy]) if (view.tag == kCCAResizeBlurSnapshotTag) [view removeFromSuperview];
 
     // Snapshot crossfades briefly rendered both label endpoints. During live
@@ -8522,7 +8584,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     } completion:^(__unused BOOL finished) {
     @try {
         if (objc_getAssociatedObject(presentation, kCCAResizePresentationTransitionKey) != token) return;
-        objc_setAssociatedObject(presentation, kCCAResizePresentationTransitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(presentation, kCCAResizePresentationTransitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (completion) completion();
     
     } @catch (NSException *cca_block_exception) { CCALogHookException("async block", cca_block_exception); }
@@ -8639,7 +8701,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         }
     }
     if (!presentsExpandedButton) {
-        if (presentation) objc_setAssociatedObject(presentation, kCCAResizePresentationLayoutKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        if (presentation) CCASetAssociated(presentation, kCCAResizePresentationLayoutKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
         if (presentation && !objc_getAssociatedObject(presentation, kCCAResizePresentationTransitionKey)) {
             [self transitionResizedPresentation:presentation appearing:NO outgoingSharpImage:nil outgoingImage:nil outgoingFrame:CGRectZero completion:^{
     @try { [presentation removeFromSuperview]; 
@@ -8749,7 +8811,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             ownedGlyph.hidden = YES;
         }
     }];
-    objc_setAssociatedObject(presentation, kCCAResizePresentationLayoutKey, layoutMode, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    CCASetAssociated(presentation, kCCAResizePresentationLayoutKey, layoutMode, OBJC_ASSOCIATION_COPY_NONATOMIC);
     [buttonView bringSubviewToFront:presentation];
     if (createdPresentation || snappedLayoutChanged) {
         [self transitionResizedPresentation:presentation appearing:YES outgoingSharpImage:nil outgoingImage:nil outgoingFrame:CGRectZero completion:nil];
@@ -8766,8 +8828,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     UIView *view = module.view;
     if (!view) return;
     if (!objc_getAssociatedObject(view, kCCAOriginalCornerRadiusKey)) {
-        objc_setAssociatedObject(view, kCCAOriginalCornerRadiusKey, @(view.layer.cornerRadius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, kCCAOriginalMasksToBoundsKey, @(view.layer.masksToBounds), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(view, kCCAOriginalCornerRadiusKey, @(view.layer.cornerRadius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(view, kCCAOriginalMasksToBoundsKey, @(view.layer.masksToBounds), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (gEnabled) {
         view.layer.cornerRadius = [self refinedCornerRadiusForModuleView:view];
@@ -9442,8 +9504,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         CCUILayoutSize start = [self currentResizeSizeForIdentifier:identifier base:base];
         NSValue *startValue = [NSValue value:&start withObjCType:@encode(CCUILayoutSize)];
-        objc_setAssociatedObject(gesture, kCCAResizeStartSizeKey, startValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAResizeCandidateSizeKey, startValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAResizeStartSizeKey, startValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAResizeCandidateSizeKey, startValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIView *moduleView = objc_getAssociatedObject(handle, kCCARemoveModuleViewKey);
         gCCAResizeInProgress = YES;
         gCCAActiveResizeModuleView = moduleView;
@@ -9462,19 +9524,19 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                 }
                 [viewQueue addObjectsFromArray:view.subviews];
             }
-            objc_setAssociatedObject(gesture, kCCAResizeSuppressedGesturesKey, suppressed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCAResizeSuppressedGesturesKey, suppressed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (moduleView) {
             CGRect startFrame = CGRectMake(CGRectGetMinX(moduleView.frame), CGRectGetMinY(moduleView.frame), CGRectGetWidth(moduleView.bounds), CGRectGetHeight(moduleView.bounds));
-            objc_setAssociatedObject(gesture, kCCAResizePreviewStartFrameKey, [NSValue valueWithCGRect:startFrame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCAResizePreviewStartFrameKey, [NSValue valueWithCGRect:startFrame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             UIView *buttonView = CCAFindSubviewWithClassName(moduleView, @"CCUIButtonModuleView");
             // Modules without a button hierarchy (now playing) host the snap
             // preview override on the module view itself so descendant layout
             // (CCAResizedPreviewSizeForDescendant) tracks the candidate size.
             UIView *overrideHost = buttonView ?: moduleView;
             if (overrideHost) {
-                objc_setAssociatedObject(overrideHost, kCCAResizePreviewKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(overrideHost, kCCAResizePresentationSizeOverrideKey, @[@(start.width), @(start.height)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(overrideHost, kCCAResizePreviewKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(overrideHost, kCCAResizePresentationSizeOverrideKey, @[@(start.width), @(start.height)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
         [UIView animateWithDuration:0.12 animations:^{ handle.transform = CGAffineTransformMakeScale(1.08, 1.08); handle.alpha = 1.0; }];
@@ -9520,10 +9582,10 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     CCUILayoutSize prior = {};
     [priorValue getValue:&prior];
     if (candidate.width != prior.width || candidate.height != prior.height) {
-        objc_setAssociatedObject(gesture, kCCAResizeCandidateSizeKey, [NSValue value:&candidate withObjCType:@encode(CCUILayoutSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAResizeCandidateSizeKey, [NSValue value:&candidate withObjCType:@encode(CCUILayoutSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIView *buttonView = CCAFindSubviewWithClassName(moduleView, @"CCUIButtonModuleView");
         UIView *overrideHost = buttonView ?: moduleView;
-        if (overrideHost) objc_setAssociatedObject(overrideHost, kCCAResizePresentationSizeOverrideKey, @[@(candidate.width), @(candidate.height)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (overrideHost) CCASetAssociated(overrideHost, kCCAResizePresentationSizeOverrideKey, @[@(candidate.width), @(candidate.height)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if ([identifier isEqualToString:@"com.apple.mediaremote.controlcenter.nowplaying"]) {
             for (UIView *view = moduleView; view; view = view.superview) [view setNeedsLayout];
             [moduleView layoutIfNeeded];
@@ -9557,8 +9619,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             // animation reapplies the invariant compact glyph anchor.
             UIView *commitOverrideHost = buttonView ?: moduleView;
             if (commitOverrideHost) {
-                objc_setAssociatedObject(commitOverrideHost, kCCAResizePreviewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(commitOverrideHost, kCCAResizePresentationSizeOverrideKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(commitOverrideHost, kCCAResizePreviewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(commitOverrideHost, kCCAResizePresentationSizeOverrideKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             CGRect endpointFrame = startFrame;
             endpointFrame.size = CGSizeMake(kCCAGridCellSize + (candidate.width - 1) * kCCAGridStep,
@@ -9581,11 +9643,11 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         void (^finishPreview)(void) = ^{
             NSArray<UIGestureRecognizer *> *suppressedGestures = objc_getAssociatedObject(gesture, kCCAResizeSuppressedGesturesKey);
             for (UIGestureRecognizer *suppressed in suppressedGestures) suppressed.enabled = YES;
-            objc_setAssociatedObject(gesture, kCCAResizeSuppressedGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCAResizeSuppressedGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             UIView *finishOverrideHost = buttonView ?: moduleView;
             if (finishOverrideHost) {
-                objc_setAssociatedObject(finishOverrideHost, kCCAResizePreviewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(finishOverrideHost, kCCAResizePresentationSizeOverrideKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(finishOverrideHost, kCCAResizePreviewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(finishOverrideHost, kCCAResizePresentationSizeOverrideKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             [self clearEditGridLandingRectsForOverlay:overlay];
             if (moduleView && !committed && !CGRectIsEmpty(startFrame)) {
@@ -9612,9 +9674,9 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         };
         if (committed) CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), finishPreview);
         else [UIView animateWithDuration:0.20 animations:finishPreview];
-        objc_setAssociatedObject(gesture, kCCAResizeStartSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAResizeCandidateSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCAResizePreviewStartFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAResizeStartSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAResizeCandidateSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCAResizePreviewStartFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     } @catch (NSException *cca_exception) {
@@ -9658,15 +9720,15 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         gCCADragInProgress = YES;
         gCCAActiveDragModuleView = moduleView;
         gCCAActiveDragModuleIdentifier = [sourceID copy];
-        objc_setAssociatedObject(gesture, @selector(moduleControllerForShield:), moduleView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, @selector(modulePanned:), sourceID, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragStartPointKey, [NSValue valueWithCGPoint:location], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, @selector(moduleControllerForShield:), moduleView, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, @selector(modulePanned:), sourceID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartPointKey, [NSValue valueWithCGPoint:location], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CGRect visibleSourceFrame = CCAVisibleModuleFrame(source, overlay);
         CGPoint grabOffset = CGPointMake(location.x - CGRectGetMinX(visibleSourceFrame), location.y - CGRectGetMinY(visibleSourceFrame));
-        objc_setAssociatedObject(gesture, kCCADragGrabOffsetKey, [NSValue valueWithCGPoint:grabOffset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragMovedKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragGrabOffsetKey, [NSValue valueWithCGPoint:grabOffset], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragMovedKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSArray *baseOrder = gCCAProviderOrder.count ? gCCAProviderOrder : [self enabledModuleIdentifiers];
-        objc_setAssociatedObject(gesture, kCCADragBaseOrderKey, [baseOrder copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragBaseOrderKey, [baseOrder copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIView *proxy = [[UIView alloc] initWithFrame:CCAVisibleModuleFrame(source, overlay)];
         proxy.bounds = (CGRect){CGPointZero, moduleView.bounds.size};
         proxy.layer.cornerRadius = moduleView.layer.cornerRadius;
@@ -9775,14 +9837,14 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             [proxy addSubview:chromeSnapshot];
         }
         [overlay.view addSubview:proxy];
-        objc_setAssociatedObject(gesture, kCCADragProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragProxyStartFrameKey, [NSValue valueWithCGRect:proxy.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragProxyStartFrameKey, [NSValue valueWithCGRect:proxy.frame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSMutableDictionary<NSString *, NSValue *> *baseFrames = [NSMutableDictionary dictionary];
         for (UIViewController *candidate in CCACollectModuleControllers(overlay)) {
             NSString *candidateID = CCAModuleIdentifier(candidate);
             if (candidateID.length) baseFrames[candidateID] = [NSValue valueWithCGRect:CCAVisibleModuleFrame(candidate, overlay)];
         }
-        objc_setAssociatedObject(gesture, kCCADragBaseFramesKey, baseFrames, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragBaseFramesKey, baseFrames, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSUInteger sourcePage = gCCACurrentPage;
         CCUILayoutRect sourceLogical = {};
         BOOL hasSourceLogical = NO;
@@ -9796,7 +9858,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             sourcePage = CCAPageForRect(sourceLogical);
             hasSourceLogical = sourceLogical.size.width > 0 && sourceLogical.size.height > 0;
         }
-        objc_setAssociatedObject(gesture, kCCADragStartPageKey, @(sourcePage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartPageKey, @(sourcePage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CCAEditGridView *grid = [self editGridForPage:sourcePage overlay:overlay];
         if (!grid) grid = objc_getAssociatedObject(overlay, kCCAEditGridKey);
         grid.landingCornerRadius = moduleView.layer.cornerRadius;
@@ -9812,7 +9874,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                                         kCCAGridCellSize + (sourceLogical.size.height - 1) * kCCAGridStep);
             }
         }
-        objc_setAssociatedObject(gesture, kCCADragStartFrameKey, [NSValue valueWithCGRect:startFrame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartFrameKey, [NSValue valueWithCGRect:startFrame], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSMutableArray<NSValue *> *remainingOccupied = [NSMutableArray array];
         for (NSValue *value in grid.occupiedRects) if (!CGRectIntersectsRect(value.CGRectValue, startFrame)) [remainingOccupied addObject:value];
         grid.occupiedRects = remainingOccupied;
@@ -9827,7 +9889,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             chrome.hidden = YES;
             chrome.alpha = 0.0;
         }
-        objc_setAssociatedObject(gesture, kCCADragHiddenChromeKey, hiddenChrome, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragHiddenChromeKey, hiddenChrome, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIVisualEffectView *dragBorder = objc_getAssociatedObject(moduleView, @selector(applyEditingToModule:editing:));
         moduleView.alpha = 0.0;
         dragBorder.alpha = 0.0;
@@ -9837,7 +9899,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     } else if (gesture.state == UIGestureRecognizerStateChanged) {
         if (!moduleView) return;
         BOOL moved = hypot(translation.x, translation.y) >= 9.0;
-        if (moved) objc_setAssociatedObject(gesture, kCCADragMovedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (moved) CCASetAssociated(gesture, kCCADragMovedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIView *proxy = objc_getAssociatedObject(gesture, kCCADragProxyKey);
         // Translate in overlay coordinates first, then retain the small lifted
         // scale around the proxy.  Reversing these transforms scales the drag
@@ -9847,7 +9909,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         CGRect proxyStartFrame = [objc_getAssociatedObject(gesture, kCCADragProxyStartFrameKey) CGRectValue];
         CGRect draggedFrame = CGRectOffset(proxyStartFrame, translation.x, translation.y);
         NSUInteger dragPage = MIN(gCCACurrentPage, gCCAPageCount ? gCCAPageCount - 1 : 0);
-        objc_setAssociatedObject(gesture, kCCADragStartPageKey, @(dragPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartPageKey, @(dragPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         CCAEditGridView *grid = [self editGridForPage:dragPage overlay:overlay];
         if (!grid) grid = objc_getAssociatedObject(overlay, kCCAEditGridKey);
         // Edge dwell auto-paging: the finger must sit beyond the actual
@@ -9868,27 +9930,27 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                 NSNumber *storedDirection = objc_getAssociatedObject(gesture, kCCADragEdgeDwellDirectionKey);
                 NSNumber *dwellStart = objc_getAssociatedObject(gesture, kCCADragEdgeDwellKey);
                 if (!dwellStart || storedDirection.integerValue != dwellDirection) {
-                    objc_setAssociatedObject(gesture, kCCADragEdgeDwellKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(gesture, kCCADragEdgeDwellDirectionKey, @(dwellDirection), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragEdgeDwellKey, @(CACurrentMediaTime()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragEdgeDwellDirectionKey, @(dwellDirection), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 } else if (CACurrentMediaTime() - dwellStart.doubleValue > 0.72) {
-                    objc_setAssociatedObject(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     NSUInteger targetPage = dwellDirection < 0 ? gCCACurrentPage - 1 : gCCACurrentPage + 1;
                     CCAHaptic();
                     [self clearEditGridLandingRectsForOverlay:overlay];
                     [self setCurrentPage:targetPage forOverlay:overlay animated:YES];
-                    objc_setAssociatedObject(gesture, kCCADragStartPageKey, @(targetPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(gesture, kCCADragLandingOriginKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
-                    objc_setAssociatedObject(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragStartPageKey, @(targetPage), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragLandingOriginKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
                 }
             } else {
-                objc_setAssociatedObject(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         } else {
-            objc_setAssociatedObject(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         CGRect startFrame = [objc_getAssociatedObject(gesture, kCCADragStartFrameKey) CGRectValue];
         CGPoint grabOffset = [objc_getAssociatedObject(gesture, kCCADragGrabOffsetKey) CGPointValue];
@@ -9914,7 +9976,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         if (moved && nearestSlot != NSNotFound && grid.columns > 0) {
             NSUInteger landingColumn = nearestSlot % grid.columns;
             NSUInteger landingRow = nearestSlot / grid.columns;
-            objc_setAssociatedObject(gesture, kCCADragLandingOriginKey, @[@(landingColumn), @(landingRow)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCADragLandingOriginKey, @[@(landingColumn), @(landingRow)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             NSMutableArray<NSValue *> *snappedLanding = [NSMutableArray array];
             for (NSUInteger dy = 0; dy < footprintRows; dy++) {
                 for (NSUInteger dx = 0; dx < footprintColumns; dx++) {
@@ -9924,7 +9986,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             }
             [self setEditGridLandingRects:snappedLanding forPage:dragPage overlay:overlay];
         } else {
-            objc_setAssociatedObject(gesture, kCCADragLandingOriginKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCADragLandingOriginKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [self clearEditGridLandingRectsForOverlay:overlay];
         }
 
@@ -9956,16 +10018,16 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         NSString *pendingTargetID = objc_getAssociatedObject(gesture, kCCADragPendingTargetIDKey);
         BOOL previewLocked = [objc_getAssociatedObject(gesture, kCCADragPreviewLockedKey) boolValue];
         if (!previewTargetID.length) {
-            objc_setAssociatedObject(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            CCASetAssociated(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
             if (previousTargetID.length) {
-                objc_setAssociatedObject(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                CCASetAssociated(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
             }
             if (!previewLocked && previousTargetID.length) {
                 [self applyLivePreviewOrder:objc_getAssociatedObject(gesture, kCCADragBaseOrderKey) overlay:overlay];
             }
         }
         if (!previewLocked && previewTargetID.length && ![previewTargetID isEqualToString:previousTargetID] && ![previewTargetID isEqualToString:pendingTargetID]) {
-            objc_setAssociatedObject(gesture, kCCADragPendingTargetIDKey, previewTargetID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            CCASetAssociated(gesture, kCCADragPendingTargetIDKey, previewTargetID, OBJC_ASSOCIATION_COPY_NONATOMIC);
             NSString *candidateTargetID = [previewTargetID copy];
             CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), ^{
                 NSString *stillPending = objc_getAssociatedObject(gesture, kCCADragPendingTargetIDKey);
@@ -9975,20 +10037,20 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
                 NSUInteger targetIndex = [previewOrder indexOfObject:candidateTargetID];
                 if (sourceIndex == NSNotFound || targetIndex == NSNotFound) return;
                 [previewOrder exchangeObjectAtIndex:sourceIndex withObjectAtIndex:targetIndex];
-                objc_setAssociatedObject(gesture, kCCADragPreviewTargetIDKey, candidateTargetID, OBJC_ASSOCIATION_COPY_NONATOMIC);
-                objc_setAssociatedObject(gesture, kCCADragPreviewLockedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(gesture, kCCADragPreviewTargetIDKey, candidateTargetID, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                CCASetAssociated(gesture, kCCADragPreviewLockedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [self applyLivePreviewOrder:previewOrder overlay:overlay];
                 CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), ^{
                     NSString *committedTarget = objc_getAssociatedObject(gesture, kCCADragPreviewTargetIDKey);
                     if (gesture.state == UIGestureRecognizerStateChanged && [committedTarget isEqualToString:candidateTargetID] && [self layoutHasIllegalOverlapInOverlay:overlay]) {
-                        objc_setAssociatedObject(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
-                        objc_setAssociatedObject(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                        CCASetAssociated(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                        CCASetAssociated(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
                         [self applyLivePreviewOrder:objc_getAssociatedObject(gesture, kCCADragBaseOrderKey) overlay:overlay];
                         [self clearEditGridLandingRectsForOverlay:overlay];
                     }
                 });
                 CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), ^{
-                    objc_setAssociatedObject(gesture, kCCADragPreviewLockedKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    CCASetAssociated(gesture, kCCADragPreviewLockedKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 });
             });
         }
@@ -10211,25 +10273,25 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         CGRect originalFrame = [objc_getAssociatedObject(gesture, kCCADragStartFrameKey) CGRectValue];
         if (!didSwap && !didBlankMove && !CGRectIsEmpty(originalFrame)) grid.occupiedRects = [grid.occupiedRects arrayByAddingObject:[NSValue valueWithCGRect:originalFrame]];
         [grid setNeedsDisplay];
-        objc_setAssociatedObject(gesture, @selector(moduleControllerForShield:), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, @selector(modulePanned:), @"overlayPan", OBJC_ASSOCIATION_COPY_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragStartFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragStartPointKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragPreviewTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragBaseOrderKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragProxyStartFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragBaseFramesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragPreviewLockedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragGrabOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragLandingOriginKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragStartPageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragMovedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(gesture, kCCADragHiddenChromeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, @selector(moduleControllerForShield:), nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, @selector(modulePanned:), @"overlayPan", OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartPointKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragPreviewTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragBaseOrderKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragPreviewTargetIDKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragProxyStartFrameKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragBaseFramesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragPendingTargetIDKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragPreviewLockedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragGrabOffsetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragLandingOriginKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragStartPageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragEdgeDwellKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragEdgeDwellDirectionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragMovedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(gesture, kCCADragHiddenChromeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UIViewController *settleOverlay = overlay;
         CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), ^{
             gCCADragInProgress = NO;
@@ -10260,7 +10322,9 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     @try {
     UIView *view = module.view;
     if (!view) return;
+    CCAEditCrumb(@"crumb apply %@ A start", NSStringFromClass(module.class));
     [self applyRefinedLookToModule:module];
+    CCAEditCrumb(@"crumb apply %@ B refined look done", NSStringFromClass(module.class));
     if (editing && gEnabled) {
         view.layer.cornerRadius = [self editingModuleCornerRadiusForSize:view.bounds.size];
     }
@@ -10273,7 +10337,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         if (!border) {
             border = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect cca_effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialLight]];
             border.userInteractionEnabled = NO;
-            objc_setAssociatedObject(view, @selector(applyEditingToModule:editing:), border, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(view, @selector(applyEditingToModule:editing:), border, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         UIView *wrapper = view.superview;
         if (wrapper && border.superview != wrapper) {
@@ -10294,6 +10358,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         }
     } else if (border) { border.hidden = YES; [border.layer removeAllAnimations]; }
 
+    CCAEditCrumb(@"crumb apply %@ C border done", NSStringFromClass(module.class));
     if (editing && !shield) {
         shield = [[UIView alloc] initWithFrame:view.bounds];
         shield.tag = kCCAEditShieldTag;
@@ -10322,6 +10387,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         resize.alpha = 0.0;
         return;
     }
+    CCAEditCrumb(@"crumb apply %@ D resize", NSStringFromClass(module.class));
     if (editing && supportsResize) {
         if (!resize) {
             resize = [CCAExpandedHitButton buttonWithType:UIButtonTypeCustom];
@@ -10350,12 +10416,12 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             resizePan.cancelsTouchesInView = YES;
             resizePan.delegate = self;
             [resize addGestureRecognizer:resizePan];
-            objc_setAssociatedObject(resize, @selector(resizePanned:), moduleIdentifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
-            objc_setAssociatedObject(resize, kCCARemoveModuleViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(view, kCCAResizeButtonKey, resize, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(resize, @selector(resizePanned:), moduleIdentifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            CCASetAssociated(resize, kCCARemoveModuleViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(view, kCCAResizeButtonKey, resize, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [resizeHost addSubview:resize];
         }
-        objc_setAssociatedObject(resize, @selector(resizePanned:), moduleIdentifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(resize, @selector(resizePanned:), moduleIdentifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
         resize.accessibilityLabel = [NSString stringWithFormat:@"Resize %@", moduleIdentifier.lastPathComponent ?: @"module"];
         resize.accessibilityHint = @"Drag to change the module size";
         if (resizeHost && resize.superview != resizeHost) {
@@ -10388,7 +10454,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             if ([layer.name isEqualToString:@"CCAsterResizeBacking"]) [layer removeFromSuperlayer];
             else if ([layer.name isEqualToString:@"CCAsterResizePill"] && [layer isKindOfClass:[CAShapeLayer class]]) ((CAShapeLayer *)layer).path = cornerPath.CGPath;
         }
-        objc_setAssociatedObject(resize, kCCASmallModuleChromeKey,
+        CCASetAssociated(resize, kCCASmallModuleChromeKey,
             @(MIN(CGRectGetWidth(view.bounds), CGRectGetHeight(view.bounds)) < 100.0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         resize.hidden = NO;
         resize.alpha = 1.0;
@@ -10397,8 +10463,12 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         resize.hidden = YES;
     }
 
-    if (editing && gRemovalButtonsEnabled) {
-        NSString *identifier = CCAIdentifierIsSystemFixed(moduleIdentifier, [self fixedModuleIdentifiers]) ? nil : moduleIdentifier;
+    CCAEditCrumb(@"crumb apply %@ E remove bubble", NSStringFromClass(module.class));
+    NSString *removableIdentifier = CCAIdentifierIsSystemFixed(moduleIdentifier, [self fixedModuleIdentifiers]) ? nil : moduleIdentifier;
+    // Only enter the bubble block when a bubble exists or can be created. For fixed modules there is
+    // neither, and the block used to call CCASetAssociated(nil, ...) which SIGSEGVs on iOS 12.
+    if (editing && gRemovalButtonsEnabled && (remove || removableIdentifier.length)) {
+        NSString *identifier = removableIdentifier;
         if (!remove && identifier.length) {
             remove = [CCAExpandedHitButton buttonWithType:UIButtonTypeCustom];
             remove.tag = kCCARemoveButtonTag;
@@ -10415,17 +10485,17 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             minusGlyph.userInteractionEnabled = NO;
             [remove addSubview:minusGlyph];
             [remove addTarget:self action:@selector(removeTapped:) forControlEvents:UIControlEventTouchUpInside];
-            objc_setAssociatedObject(remove, @selector(removeTapped:), identifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
-            objc_setAssociatedObject(remove, kCCARemoveModuleViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(view, kCCARemoveButtonKey, remove, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(remove, @selector(removeTapped:), identifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            CCASetAssociated(remove, kCCARemoveModuleViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(view, kCCARemoveButtonKey, remove, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [chromeHost addSubview:remove];
         }
         if (chromeHost && remove.superview != chromeHost) {
             [remove removeFromSuperview];
             [chromeHost addSubview:remove];
         }
-        if (identifier.length) objc_setAssociatedObject(remove, @selector(removeTapped:), identifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        if (remove) objc_setAssociatedObject(remove, kCCARemoveModuleViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (identifier.length) CCASetAssociated(remove, @selector(removeTapped:), identifier, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(remove, kCCARemoveModuleViewKey, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         // The remove bubble is now a visual affordance only; it must not swallow
         // touches or the module underneath it can't be picked up. Removal is
         // triggered heuristically from the drag recogniser on drop (a tap that
@@ -10433,12 +10503,13 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         remove.userInteractionEnabled = NO;
         CGRect moduleFrame = [view convertRect:view.bounds toView:overlay.view];
         [self positionEditControlsForModuleView:view overlay:overlay overlayFrame:moduleFrame];
-        objc_setAssociatedObject(remove, kCCASmallModuleChromeKey,
+        if (remove) CCASetAssociated(remove, kCCASmallModuleChromeKey,
             @(MIN(CGRectGetWidth(view.bounds), CGRectGetHeight(view.bounds)) < 100.0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [remove.superview bringSubviewToFront:remove];
         remove.hidden = NO;
         remove.alpha = 1.0;
     } else { remove.hidden = YES; }
+    CCAEditCrumb(@"crumb apply %@ F done", NSStringFromClass(module.class));
 
     } @catch (NSException *cca_exception) {
         CCALogHookException("-[CCAsterCoordinator applyEditingToModule:editing:]", cca_exception);
@@ -10472,7 +10543,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     for (UIGestureRecognizer *gesture in view.gestureRecognizers) {
         if ([objc_getAssociatedObject(gesture, kCCADisabledGesturesKey) boolValue]) {
             gesture.enabled = YES;
-            objc_setAssociatedObject(gesture, kCCADisabledGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCADisabledGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
     for (UIView *subview in view.subviews) [self restoreCCAsterDisabledGesturesFromView:subview];
@@ -10489,15 +10560,15 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         NSMutableArray<UIGestureRecognizer *> *disabled = [NSMutableArray array];
         [self collectEnabledNativeEditingGesturesFromView:overlay.view into:disabled];
         for (UIGestureRecognizer *gesture in disabled) {
-            objc_setAssociatedObject(gesture, kCCADisabledGesturesKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(gesture, kCCADisabledGesturesKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             gesture.enabled = NO;
         }
-        objc_setAssociatedObject(overlay, kCCADisabledGesturesKey, disabled, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCADisabledGesturesKey, disabled, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else {
         NSArray<UIGestureRecognizer *> *disabled = objc_getAssociatedObject(overlay, kCCADisabledGesturesKey);
         for (UIGestureRecognizer *gesture in disabled) gesture.enabled = YES;
         [self restoreCCAsterDisabledGesturesFromView:overlay.view];
-        objc_setAssociatedObject(overlay, kCCADisabledGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCADisabledGesturesKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     } @catch (NSException *cca_exception) {
@@ -10574,11 +10645,11 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 - (void)capturePresentationStateForView:(UIView *)view {
     @try {
     if (!objc_getAssociatedObject(view, kCCAOriginalTransformKey)) {
-        objc_setAssociatedObject(view, kCCAOriginalTransformKey, [NSValue valueWithCGAffineTransform:view.transform], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, kCCAOriginalAlphaKey, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(view, kCCAOriginalTransformKey, [NSValue valueWithCGAffineTransform:view.transform], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(view, kCCAOriginalAlphaKey, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (!objc_getAssociatedObject(view, kCCAOriginalSublayerTransformKey)) {
-        objc_setAssociatedObject(view, kCCAOriginalSublayerTransformKey, [NSValue valueWithCATransform3D:view.layer.sublayerTransform], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(view, kCCAOriginalSublayerTransformKey, [NSValue valueWithCATransform3D:view.layer.sublayerTransform], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     } @catch (NSException *cca_exception) {
@@ -10676,7 +10747,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     NSMutableDictionary<NSNumber *, CCAEditGridView *> *pageGrids = objc_getAssociatedObject(overlay, kCCAEditPageGridsKey);
     if (!pageGrids) {
         pageGrids = [NSMutableDictionary dictionary];
-        objc_setAssociatedObject(overlay, kCCAEditPageGridsKey, pageGrids, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCAEditPageGridsKey, pageGrids, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     UIView *gridStack = objc_getAssociatedObject(overlay, kCCAEditGridStackKey);
     if (!gridStack) {
@@ -10687,7 +10758,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         gridStack.clipsToBounds = YES;
         gridStack.userInteractionEnabled = NO;
         gridStack.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        objc_setAssociatedObject(overlay, kCCAEditGridStackKey, gridStack, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCAEditGridStackKey, gridStack, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (gridStack.superview != overlay.view) {
         [gridStack removeFromSuperview];
@@ -10732,10 +10803,10 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
     NSValue *currentBaseValue = baseByPage[@(gCCACurrentPage)];
     if (currentBaseValue) {
         cachedBase = currentBaseValue.CGPointValue;
-        objc_setAssociatedObject(overlay, kCCAEditGridBaseOriginKey, currentBaseValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCAEditGridBaseOriginKey, currentBaseValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else if (!cachedBaseValue && fallbackBase.x != CGFLOAT_MAX && fallbackBase.y != CGFLOAT_MAX) {
         cachedBase = fallbackBase;
-        objc_setAssociatedObject(overlay, kCCAEditGridBaseOriginKey, [NSValue valueWithCGPoint:fallbackBase], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(overlay, kCCAEditGridBaseOriginKey, [NSValue valueWithCGPoint:fallbackBase], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
     CGFloat cell = kCCAGridCellSize;
@@ -10824,7 +10895,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         if (page == gCCACurrentPage) currentGrid = grid;
     }
     if (!currentGrid) currentGrid = pageGrids[@0];
-    objc_setAssociatedObject(overlay, kCCAEditGridKey, currentGrid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(overlay, kCCAEditGridKey, currentGrid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self updateEditPageGridTransformsForOverlay:overlay];
     return currentGrid;
 
@@ -10850,8 +10921,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         UITapGestureRecognizer *shieldTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(editShieldTapped:)];
         shieldTap.cancelsTouchesInView = YES;
         shieldTap.delegate = self;
-        objc_setAssociatedObject(shieldTap, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(shieldTap, @selector(editShieldTapped:), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(shieldTap, kCCAOwnGestureKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(shieldTap, @selector(editShieldTapped:), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [touchShield addGestureRecognizer:shieldTap];
         [overlay.view addSubview:touchShield];
     }
@@ -10931,8 +11002,8 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             [oldPageGrids removeAllObjects];
             UIView *oldGridStack = objc_getAssociatedObject(overlay, kCCAEditGridStackKey);
             [oldGridStack removeFromSuperview];
-            objc_setAssociatedObject(overlay, kCCAEditGridStackKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(overlay, kCCAEditGridKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(overlay, kCCAEditGridStackKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(overlay, kCCAEditGridKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             // The private module collection performs one more layout pass as
             // edit mode finishes. On nonzero pages that pass can replace our
             // collection transform with its native identity transform, which
@@ -11211,6 +11282,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 
 - (void)closeTapped {
     @try {
+    gCCAAddTargetPage = NSNotFound;
     [self.presentingViewController dismissViewControllerAnimated:YES completion:nil];
 
     } @catch (NSException *cca_exception) {
@@ -11446,7 +11518,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
             [cell addSubview:name];
             UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(cellTapped:)];
             [cell addGestureRecognizer:tap];
-            objc_setAssociatedObject(cell, @selector(cellTapped:), entry[@"identifier"], OBJC_ASSOCIATION_COPY_NONATOMIC);
+            CCASetAssociated(cell, @selector(cellTapped:), entry[@"identifier"], OBJC_ASSOCIATION_COPY_NONATOMIC);
             [container addSubview:cell];
             sectionBottom = MAX(sectionBottom, itemY + cellHeight);
         }
@@ -11508,20 +11580,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 
 %hook CCUIModuleCollectionViewController
 
-- (CCUILayoutSize)moduleLayoutSizeForContentModuleContext:(id)context forOrientation:(NSInteger)orientation {
-    @try {
-    CCUILayoutSize size = %orig;
-    NSString *identifier = [context respondsToSelector:@selector(moduleIdentifier)] ? ((id (*)(id, SEL))objc_msgSend)(context, @selector(moduleIdentifier)) : nil;
-    if (identifier.length && !gCCABaseLayoutSizes[identifier]) gCCABaseLayoutSizes[identifier] = [NSValue value:&size withObjCType:@encode(CCUILayoutSize)];
-    NSArray<NSNumber *> *custom = gCCACustomSizes[identifier];
-    if (custom.count >= 2) size = (CCUILayoutSize){custom[0].unsignedIntegerValue, custom[1].unsignedIntegerValue};
-    return size;
 
-    } @catch (NSException *cca_exception) {
-        CCALogHookException("-[CCUIModuleCollectionViewController moduleLayoutSizeForContentModuleContext:forOrientation:]", cca_exception);
-        return %orig;
-    }
-}
 
 - (CCUILayoutRect)layoutView:(id)layoutView layoutRectForSubview:(UIView *)subview {
     @try {
@@ -11533,7 +11592,21 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
         UIView *candidateView = [value isKindOfClass:[UIView class]] ? value : ([value respondsToSelector:@selector(view)] ? [value view] : nil);
         if (candidateView == subview) { identifier = key; *stop = YES; }
     }];
+    static NSUInteger layoutDiagnostics = 0;
+    if (!identifier.length) {
+        for (UIViewController *child in [(UIViewController *)self childViewControllers]) {
+            if (child.view == subview) { identifier = CCAModuleIdentifier(child); break; }
+        }
+        if (layoutDiagnostics < 6) {
+            layoutDiagnostics++;
+            CCALog(@"layoutRect: container map %@; resolved %@ via child view controllers", containers ? @"found" : @"missing", identifier ?: @"(none)");
+        }
+    }
     if (identifier.length) {
+        if (layoutDiagnostics < 24) {
+            layoutDiagnostics++;
+            CCALog(@"layoutRect %@ native origin=(%lu,%lu) size=%lux%lu", identifier, (unsigned long)rect.origin.x, (unsigned long)rect.origin.y, (unsigned long)rect.size.width, (unsigned long)rect.size.height);
+        }
         if (!gCCABaseLayoutSizes[identifier]) gCCABaseLayoutSizes[identifier] = [NSValue value:&rect.size withObjCType:@encode(CCUILayoutSize)];
         gCCANativeLayoutRects[identifier] = [NSValue value:&rect withObjCType:@encode(CCUILayoutRect)];
         NSArray<NSNumber *> *customOrigin = gCCACustomOrigins[identifier];
@@ -11563,7 +11636,32 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 
 
 
-%group CCAG01_MTMaterialView
+%group CCAG01_CCUIModuleCollectionViewController
+
+%hook CCUIModuleCollectionViewController
+
+- (CCUILayoutSize)moduleLayoutSizeForContentModuleContext:(id)context forOrientation:(NSInteger)orientation {
+    @try {
+    CCUILayoutSize size = %orig;
+    NSString *identifier = [context respondsToSelector:@selector(moduleIdentifier)] ? ((id (*)(id, SEL))objc_msgSend)(context, @selector(moduleIdentifier)) : nil;
+    if (identifier.length && !gCCABaseLayoutSizes[identifier]) gCCABaseLayoutSizes[identifier] = [NSValue value:&size withObjCType:@encode(CCUILayoutSize)];
+    NSArray<NSNumber *> *custom = gCCACustomSizes[identifier];
+    if (custom.count >= 2) size = (CCUILayoutSize){custom[0].unsignedIntegerValue, custom[1].unsignedIntegerValue};
+    return size;
+
+    } @catch (NSException *cca_exception) {
+        CCALogHookException("-[CCUIModuleCollectionViewController moduleLayoutSizeForContentModuleContext:forOrientation:]", cca_exception);
+        return %orig;
+    }
+}
+
+%end
+
+%end
+
+
+
+%group CCAG02_MTMaterialView
 
 %hook MTMaterialView
 
@@ -11621,7 +11719,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 
 
 
-%group CCAG02_CCUIModuleCollectionView
+%group CCAG03_CCUIModuleCollectionView
 
 %hook CCUIModuleCollectionView
 
@@ -11731,7 +11829,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 
 
 
-%group CCAG03_UIWindow
+%group CCAG04_UIWindow
 
 %hook UIWindow
 
@@ -11764,7 +11862,7 @@ static NSUInteger CCADerivedVisiblePageForOverlay(UIViewController *overlay) {
 
 
 
-%group CCAG04_UIView
+%group CCAG05_UIView
 
 %hook UIView
 
@@ -11939,7 +12037,7 @@ static void CCAConfigureNowPlayingLayout(UIView *nowPlayingView) {
         // stored mode and give the wrapper its corner chrome back so the
         // native expanded layout isn't missing pieces.
         if (objc_getAssociatedObject(nowPlayingView, kCCANowPlayingLayoutModeKey)) {
-            objc_setAssociatedObject(nowPlayingView, kCCANowPlayingLayoutModeKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            CCASetAssociated(nowPlayingView, kCCANowPlayingLayoutModeKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
             UIView *wrapper = CCAMediaAncestorOfClass(nowPlayingView, @"MRUControlCenterView");
             UIView *cornerRouting = CCAIvarView(wrapper, "_routingButton");
             UIView *cornerMore = CCAIvarView(wrapper, "_moreButton");
@@ -11984,7 +12082,7 @@ static void CCAConfigureNowPlayingLayout(UIView *nowPlayingView) {
     }
     NSString *mode = CCAMediaModeForNowPlayingView(nowPlayingView);
     NSString *previous = objc_getAssociatedObject(nowPlayingView, kCCANowPlayingLayoutModeKey);
-    objc_setAssociatedObject(nowPlayingView, kCCANowPlayingLayoutModeKey, mode, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    CCASetAssociated(nowPlayingView, kCCANowPlayingLayoutModeKey, mode, OBJC_ASSOCIATION_COPY_NONATOMIC);
 
     UIView *artwork = CCAIvarView(nowPlayingView, "_artworkView");
     UIView *header = CCAIvarView(nowPlayingView, "_headerView");
@@ -12175,9 +12273,9 @@ static void CCAResetConnectivityCompactTransforms(UIViewController *controller) 
             if (child) {
                 child.view.transform = CGAffineTransformIdentity;
                 UIView *roundButton = CCAFindSubviewWithClassName(child.view, @"CCUIRoundButton");
-                objc_setAssociatedObject(roundButton, kCCAConnectivityExpandedCardKey, nil, OBJC_ASSOCIATION_ASSIGN);
-                objc_setAssociatedObject(roundButton, kCCAConnectivityExpandedSurfaceKey, nil, OBJC_ASSOCIATION_ASSIGN);
-                objc_setAssociatedObject(roundButton, kCCAConnectivityExpandedGridGlyphKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(roundButton, kCCAConnectivityExpandedCardKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                CCASetAssociated(roundButton, kCCAConnectivityExpandedSurfaceKey, nil, OBJC_ASSOCIATION_ASSIGN);
+                CCASetAssociated(roundButton, kCCAConnectivityExpandedGridGlyphKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 for (UIView *glyph in CCACompactGlyphHosts(roundButton)) glyph.transform = CGAffineTransformIdentity;
             }
         }
@@ -12212,7 +12310,7 @@ static void CCARestoreSuppressedMaterialsInTree(UIView *root) {
         UIView *candidate = queue.firstObject;
         [queue removeObjectAtIndex:0];
         if ([objc_getAssociatedObject(candidate, kCCAConnectivitySuppressedSurfaceKey) boolValue]) {
-            objc_setAssociatedObject(candidate, kCCAConnectivitySuppressedSurfaceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(candidate, kCCAConnectivitySuppressedSurfaceKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             candidate.hidden = NO;
             candidate.alpha = 1.0;
             candidate.layer.opacity = 1.0;
@@ -12262,7 +12360,7 @@ static UIImage *CCAConnectivityControlSnapshot(UIViewController *child, CGSize t
     if (![objc_getAssociatedObject(child, kCCAConnectivityProxyPreparedKey) boolValue]) {
         [child beginAppearanceTransition:YES animated:NO];
         [child endAppearanceTransition];
-        objc_setAssociatedObject(child, kCCAConnectivityProxyPreparedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(child, kCCAConnectivityProxyPreparedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     BOOL childWasHidden = child.view.hidden;
     CGFloat childAlpha = child.view.alpha;
@@ -12309,7 +12407,7 @@ static UIButton *CCAConnectivitySnapshotProxy(UIView *root, NSInteger tag, CGRec
         [root addSubview:proxy];
     }
     UIView *roundButton = CCAFindSubviewWithClassName(child.view, @"CCUIRoundButton");
-    if ([roundButton isKindOfClass:[UIControl class]]) objc_setAssociatedObject(proxy, kCCAConnectivityForwardControlKey, roundButton, OBJC_ASSOCIATION_ASSIGN);
+    if ([roundButton isKindOfClass:[UIControl class]]) CCASetAssociated(proxy, kCCAConnectivityForwardControlKey, roundButton, OBJC_ASSOCIATION_ASSIGN);
     proxy.frame = frame;
     proxy.hidden = NO;
     proxy.clipsToBounds = NO;
@@ -12485,19 +12583,19 @@ static void CCAStyleExpandedConnectivityChild(UIViewController *child, UIView *c
     if (labeled != child.view) labeled.frame = child.view.bounds;
     if (roundButton) {
         roundButton.frame = CGRectMake(iconInset, iconInset, iconSide, iconSide);
-        objc_setAssociatedObject(roundButton, kCCAConnectivityExpandedCardKey, card, OBJC_ASSOCIATION_ASSIGN);
-        objc_setAssociatedObject(roundButton, kCCAConnectivityExpandedSurfaceKey, child.view, OBJC_ASSOCIATION_ASSIGN);
+        CCASetAssociated(roundButton, kCCAConnectivityExpandedCardKey, card, OBJC_ASSOCIATION_ASSIGN);
+        CCASetAssociated(roundButton, kCCAConnectivityExpandedSurfaceKey, child.view, OBJC_ASSOCIATION_ASSIGN);
         // The system reuses these button instances when connectivity moves
         // between its compact and expanded controllers. Mark only the four
         // square-grid controls, and apply/reset the glyph transform at the same
         // moment as the expanded geometry so it cannot leak into compact mode.
-        objc_setAssociatedObject(roundButton, kCCAConnectivityExpandedGridGlyphKey,
+        CCASetAssociated(roundButton, kCCAConnectivityExpandedGridGlyphKey,
                                  wide ? nil : @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         for (UIView *glyph in CCACompactGlyphHosts(roundButton)) {
             glyph.transform = wide ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.86, 0.86);
         }
     }
-    objc_setAssociatedObject(labeled, kCCAConnectivityExpandedCardKey, card, OBJC_ASSOCIATION_ASSIGN);
+    CCASetAssociated(labeled, kCCAConnectivityExpandedCardKey, card, OBJC_ASSOCIATION_ASSIGN);
 
     UILabel *title = CCAConnectivityLabel(labeled, NSSelectorFromString(@"titleLabel"));
     UILabel *subtitle = CCAConnectivityLabel(labeled, NSSelectorFromString(@"subtitleLabel"));
@@ -12761,7 +12859,7 @@ static void CCAConfigureConnectivityLayout(UIViewController *controller) {
     UIButton *bluetoothProxy = CCAConnectivitySnapshotProxy(root, kCCAConnectivityCompactBluetoothTag, bluetoothFrame,
                                                             children[@"CCUIConnectivityBluetoothViewController"]);
     if (![objc_getAssociatedObject(controller, kCCAConnectivityProxyRefreshScheduledKey) boolValue]) {
-        objc_setAssociatedObject(controller, kCCAConnectivityProxyRefreshScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(controller, kCCAConnectivityProxyRefreshScheduledKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         __weak UIViewController *weakController = controller;
         CCADispatchAfterMain(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), ^{
             UIViewController *strongController = weakController;
@@ -12822,7 +12920,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
     }];
 }
 
-%group CCAG05_MRUNowPlayingView
+%group CCAG06_MRUNowPlayingView
 
 %hook MRUNowPlayingView
 
@@ -12848,7 +12946,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 // at every level; translatesAutoresizingMaskIntoConstraints = YES keeps the
 // frames from being reclaimed by autolayout.
 
-%group CCAG06_MRUNowPlayingHeaderView
+%group CCAG07_MRUNowPlayingHeaderView
 
 %hook MRUNowPlayingHeaderView
 
@@ -12905,7 +13003,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
             // MRUTransportButton layout hook (marked below) because the button
             // re-lays its image view after this header pass.
             routing.tintColor = UIColor.whiteColor;
-            objc_setAssociatedObject(routing, kCCAMediaRouteGlyphShrinkKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(routing, kCCAMediaRouteGlyphShrinkKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             for (UIView *routingChild in routing.subviews) {
                 if (![routingChild isKindOfClass:[UIImageView class]]) continue;
                 UIImageView *glyph = (UIImageView *)routingChild;
@@ -12938,7 +13036,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG07_MRUNowPlayingLabelView
+%group CCAG08_MRUNowPlayingLabelView
 
 %hook MRUNowPlayingLabelView
 
@@ -13025,7 +13123,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG08_MPUMarqueeView
+%group CCAG09_MPUMarqueeView
 
 %hook MPUMarqueeView
 
@@ -13053,7 +13151,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG09_MRUTransportButton
+%group CCAG10_MRUTransportButton
 
 %hook MRUTransportButton
 
@@ -13088,7 +13186,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG10_MRUNowPlayingTransportControlsView
+%group CCAG11_MRUNowPlayingTransportControlsView
 
 %hook MRUNowPlayingTransportControlsView
 
@@ -13141,7 +13239,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG11_CCUIConnectivityModuleViewController
+%group CCAG12_CCUIConnectivityModuleViewController
 
 %hook CCUIConnectivityModuleViewController
 
@@ -13171,12 +13269,12 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
     static const void *kCCAConnectivityDeferredLayoutKey = &kCCAConnectivityDeferredLayoutKey;
     BOOL compact = CGRectGetWidth(controller.view.bounds) < 190.0 && CGRectGetHeight(controller.view.bounds) < 190.0 && !gCCAExpandedModuleOpen;
     if (compact && ![objc_getAssociatedObject(controller, kCCAConnectivityDeferredLayoutKey) boolValue]) {
-        objc_setAssociatedObject(controller, kCCAConnectivityDeferredLayoutKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(controller, kCCAConnectivityDeferredLayoutKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         __weak UIViewController *weakController = controller;
         CCADispatchAsyncMain(^{
             UIViewController *strongController = weakController;
             if (!strongController) return;
-            objc_setAssociatedObject(strongController, kCCAConnectivityDeferredLayoutKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(strongController, kCCAConnectivityDeferredLayoutKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             CCAConfigureConnectivityLayout(strongController);
         });
     }
@@ -13194,7 +13292,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG12_CCUIContentModuleContainerViewController
+%group CCAG13_CCUIContentModuleContainerViewController
 
 %hook CCUIContentModuleContainerViewController
 
@@ -13337,7 +13435,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG13_CCUILabeledRoundButton
+%group CCAG14_CCUILabeledRoundButton
 
 %hook CCUILabeledRoundButton
 
@@ -13378,7 +13476,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG14_CCUIRoundButton
+%group CCAG15_CCUIRoundButton
 
 %hook CCUIRoundButton
 
@@ -13430,7 +13528,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG15_AXCCIconImageView
+%group CCAG16_AXCCIconImageView
 
 %hook AXCCIconImageView
 
@@ -13466,7 +13564,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG16_UIActivityIndicatorView
+%group CCAG17_UIActivityIndicatorView
 
 %hook UIActivityIndicatorView
 
@@ -13496,7 +13594,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG17_CCUIBaseSliderView
+%group CCAG18_CCUIBaseSliderView
 
 %hook CCUIBaseSliderView
 
@@ -13574,7 +13672,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG18_CCUIContinuousSliderView
+%group CCAG19_CCUIContinuousSliderView
 
 %hook CCUIContinuousSliderView
 
@@ -13596,7 +13694,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG19_CCUICAPackageView
+%group CCAG20_CCUICAPackageView
 
 %hook CCUICAPackageView
 
@@ -13670,7 +13768,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG20_CCUIButtonModuleView
+%group CCAG21_CCUIButtonModuleView
 
 %hook CCUIButtonModuleView
 
@@ -13727,7 +13825,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG21_UIViewController
+%group CCAG22_UIViewController
 
 %hook UIViewController
 
@@ -13851,7 +13949,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG22_SBUIPowerDownViewController
+%group CCAG23_SBUIPowerDownViewController
 
 %hook SBUIPowerDownViewController
 
@@ -13885,7 +13983,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
 
 
 
-%group CCAG23_CCUIControlCenterPositionProvider
+%group CCAG24_CCUIControlCenterPositionProvider
 
 %hook CCUIControlCenterPositionProvider
 
@@ -14037,7 +14135,7 @@ static void CCAConfigureExpandedConnectivityChild(UIViewController *child) {
     // Presentation state remains nonzero throughout dismissal. Follow the
     // actual interactive progress so this chrome leaves with Control Center.
     [host.layer removeAllAnimations];
-    objc_setAssociatedObject(host, kCCAQuickAccessAnimationTokenKey, [NSObject new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CCASetAssociated(host, kCCAQuickAccessAnimationTokenKey, [NSObject new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     host.hidden = clamped <= 0.001;
     host.alpha = clamped;
     host.transform = CGAffineTransformMakeTranslation(0.0, -12.0 * (1.0 - clamped));
@@ -14399,7 +14497,7 @@ static void CCASuppressConnectivityOuterMaterial(UIPresentationController *prese
         // Our six cards are deliberately smaller than the presentation host;
         // only the stock full-platter material is suppressed.
         if (effectSurface && platterSized && !belongsToCustomContent && !objc_getAssociatedObject(candidate, kCCAConnectivitySuppressedSurfaceKey)) {
-            objc_setAssociatedObject(candidate, kCCAConnectivitySuppressedSurfaceKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            CCASetAssociated(candidate, kCCAConnectivitySuppressedSurfaceKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             candidate.alpha = 0.0;
         }
         [queue addObjectsFromArray:candidate.subviews];
@@ -14436,7 +14534,7 @@ static void CCASuppressConnectivityStockContainerMaterial(UIView *contentContain
             BOOL outerBacking = CGRectGetWidth(frame) >= containerWidth * 0.68 &&
                                 CGRectGetHeight(frame) >= containerHeight * 0.68;
             if (outerBacking) {
-                objc_setAssociatedObject(candidate, kCCAConnectivitySuppressedSurfaceKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                CCASetAssociated(candidate, kCCAConnectivitySuppressedSurfaceKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [candidate.layer removeAllAnimations];
                 candidate.hidden = YES;
                 candidate.alpha = 0.0;
@@ -15640,7 +15738,7 @@ static void CCARestoreCompactMediaLayout(UIViewController *overlay, id sourceObj
         if (!applyCCAsterLayout) {
             return;
         }
-        objc_setAssociatedObject(nowPlayingView, kCCANowPlayingLayoutModeKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        CCASetAssociated(nowPlayingView, kCCANowPlayingLayoutModeKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
         [nowPlayingView setNeedsLayout];
         [nowPlayingView layoutIfNeeded];
         CCAConfigureNowPlayingLayout(nowPlayingView);
@@ -15826,7 +15924,7 @@ static void CCARestoreCompactMediaLayout(UIViewController *overlay, id sourceObj
     CCAsterCoordinator *coordinator = [CCAsterCoordinator shared];
     UIView *pageIndicators = [overlay.view viewWithTag:kCCAPageIndicatorHostTag];
     if (pageIndicators) {
-        objc_setAssociatedObject(pageIndicators, kCCAPageIndicatorDraggingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        CCASetAssociated(pageIndicators, kCCAPageIndicatorDraggingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         BOOL revealActive = CCAExpandedChromeRevealActive();
         pageIndicators.hidden = gCCAPageCount <= 1 || !gCCAControlCenterPresented;
         if (!revealActive) pageIndicators.alpha = pageIndicators.hidden ? 0.0 : 1.0;
@@ -15980,30 +16078,31 @@ static void CCAPrefsChanged(__unused CFNotificationCenterRef center, __unused vo
         CCALog(@"loading on iOS %@", [UIDevice currentDevice].systemVersion);
         CCAInstallCrashDiagnostics();
         CCADumpControlCenterClasses();
-        if (CCAHookTargetAvailable(@"CCUIModuleCollectionViewController", @[@"moduleLayoutSizeForContentModuleContext:forOrientation:", @"layoutView:layoutRectForSubview:"], @[])) { %init(CCAG00_CCUIModuleCollectionViewController); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MTMaterialView", @[@"didMoveToSuperview", @"layoutSubviews"], @[])) { %init(CCAG01_MTMaterialView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIModuleCollectionView", @[@"initWithFrame:layoutOptions:", @"layoutSubviews", @"frameForLayoutRect:", @"hitTest:withEvent:", @"pointInside:withEvent:"], @[])) { %init(CCAG02_CCUIModuleCollectionView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"UIWindow", @[@"hitTest:withEvent:"], @[])) { %init(CCAG03_UIWindow); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"UIView", @[@"hitTest:withEvent:"], @[])) { %init(CCAG04_UIView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MRUNowPlayingView", @[@"layoutSubviews"], @[])) { %init(CCAG05_MRUNowPlayingView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MRUNowPlayingHeaderView", @[@"layoutSubviews"], @[])) { %init(CCAG06_MRUNowPlayingHeaderView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MRUNowPlayingLabelView", @[@"setAlpha:", @"layoutSubviews"], @[])) { %init(CCAG07_MRUNowPlayingLabelView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MPUMarqueeView", @[@"setAlpha:"], @[])) { %init(CCAG08_MPUMarqueeView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MRUTransportButton", @[@"layoutSubviews"], @[])) { %init(CCAG09_MRUTransportButton); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"MRUNowPlayingTransportControlsView", @[@"layoutSubviews"], @[])) { %init(CCAG10_MRUNowPlayingTransportControlsView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIConnectivityModuleViewController", @[@"preferredExpandedContentHeight", @"viewDidLayoutSubviews"], @[])) { %init(CCAG11_CCUIConnectivityModuleViewController); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIContentModuleContainerViewController", @[@"clickPresentationInteractionShouldBegin:", @"clickPresentationInteraction:previewForHighlightingAtLocation:", @"clickPresentationInteractionEnded:wasCancelled:", @"presentedViewControllerForContentModuleDetailClickPresentationInteractionController:", @"preferredExpandedContentHeight"], @[])) { %init(CCAG12_CCUIContentModuleContainerViewController); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUILabeledRoundButton", @[@"hitTest:withEvent:", @"layoutSubviews"], @[])) { %init(CCAG13_CCUILabeledRoundButton); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIRoundButton", @[@"layoutSubviews", @"setHighlighted:"], @[])) { %init(CCAG14_CCUIRoundButton); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"AXCCIconImageView", @[@"layoutSubviews"], @[])) { %init(CCAG15_AXCCIconImageView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"UIActivityIndicatorView", @[@"layoutSubviews"], @[])) { %init(CCAG16_UIActivityIndicatorView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIBaseSliderView", @[@"setValue:", @"layoutSubviews", @"_setActiveGlyphView:", @"_applyGlyphState:performConfiguration:", @"setGlyphVisible:"], @[])) { %init(CCAG17_CCUIBaseSliderView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIContinuousSliderView", @[@"_handleValueChangeGestureRecognizer:"], @[])) { %init(CCAG18_CCUIContinuousSliderView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUICAPackageView", @[@"layoutSubviews"], @[])) { %init(CCAG19_CCUICAPackageView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIButtonModuleView", @[@"setSelected:", @"layoutSubviews"], @[])) { %init(CCAG20_CCUIButtonModuleView); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"UIViewController", @[@"viewDidAppear:", @"viewDidLayoutSubviews", @"viewDidDisappear:"], @[])) { %init(CCAG21_UIViewController); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"SBUIPowerDownViewController", @[@"powerDownViewRequestCancel:", @"viewDidDisappear:"], @[])) { %init(CCAG22_SBUIPowerDownViewController); gCCAEnabledHookGroups++; }
-        if (CCAHookTargetAvailable(@"CCUIControlCenterPositionProvider", @[@"regenerateRectsWithOrderedIdentifiers:orderedSizes:"], @[])) { %init(CCAG23_CCUIControlCenterPositionProvider); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIModuleCollectionViewController", @[@"layoutView:layoutRectForSubview:"], @[])) { %init(CCAG00_CCUIModuleCollectionViewController); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIModuleCollectionViewController", @[@"moduleLayoutSizeForContentModuleContext:forOrientation:"], @[])) { %init(CCAG01_CCUIModuleCollectionViewController); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MTMaterialView", @[@"didMoveToSuperview", @"layoutSubviews"], @[])) { %init(CCAG02_MTMaterialView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIModuleCollectionView", @[@"initWithFrame:layoutOptions:", @"layoutSubviews", @"frameForLayoutRect:", @"hitTest:withEvent:", @"pointInside:withEvent:"], @[])) { %init(CCAG03_CCUIModuleCollectionView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"UIWindow", @[@"hitTest:withEvent:"], @[])) { %init(CCAG04_UIWindow); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"UIView", @[@"hitTest:withEvent:"], @[])) { %init(CCAG05_UIView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MRUNowPlayingView", @[@"layoutSubviews"], @[])) { %init(CCAG06_MRUNowPlayingView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MRUNowPlayingHeaderView", @[@"layoutSubviews"], @[])) { %init(CCAG07_MRUNowPlayingHeaderView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MRUNowPlayingLabelView", @[@"setAlpha:", @"layoutSubviews"], @[])) { %init(CCAG08_MRUNowPlayingLabelView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MPUMarqueeView", @[@"setAlpha:"], @[])) { %init(CCAG09_MPUMarqueeView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MRUTransportButton", @[@"layoutSubviews"], @[])) { %init(CCAG10_MRUTransportButton); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"MRUNowPlayingTransportControlsView", @[@"layoutSubviews"], @[])) { %init(CCAG11_MRUNowPlayingTransportControlsView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIConnectivityModuleViewController", @[@"preferredExpandedContentHeight", @"viewDidLayoutSubviews"], @[])) { %init(CCAG12_CCUIConnectivityModuleViewController); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIContentModuleContainerViewController", @[@"clickPresentationInteractionShouldBegin:", @"clickPresentationInteraction:previewForHighlightingAtLocation:", @"clickPresentationInteractionEnded:wasCancelled:", @"presentedViewControllerForContentModuleDetailClickPresentationInteractionController:", @"preferredExpandedContentHeight"], @[])) { %init(CCAG13_CCUIContentModuleContainerViewController); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUILabeledRoundButton", @[@"hitTest:withEvent:", @"layoutSubviews"], @[])) { %init(CCAG14_CCUILabeledRoundButton); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIRoundButton", @[@"layoutSubviews", @"setHighlighted:"], @[])) { %init(CCAG15_CCUIRoundButton); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"AXCCIconImageView", @[@"layoutSubviews"], @[])) { %init(CCAG16_AXCCIconImageView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"UIActivityIndicatorView", @[@"layoutSubviews"], @[])) { %init(CCAG17_UIActivityIndicatorView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIBaseSliderView", @[@"setValue:", @"layoutSubviews", @"_setActiveGlyphView:", @"_applyGlyphState:performConfiguration:", @"setGlyphVisible:"], @[])) { %init(CCAG18_CCUIBaseSliderView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIContinuousSliderView", @[@"_handleValueChangeGestureRecognizer:"], @[])) { %init(CCAG19_CCUIContinuousSliderView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUICAPackageView", @[@"layoutSubviews"], @[])) { %init(CCAG20_CCUICAPackageView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIButtonModuleView", @[@"setSelected:", @"layoutSubviews"], @[])) { %init(CCAG21_CCUIButtonModuleView); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"UIViewController", @[@"viewDidAppear:", @"viewDidLayoutSubviews", @"viewDidDisappear:"], @[])) { %init(CCAG22_UIViewController); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"SBUIPowerDownViewController", @[@"powerDownViewRequestCancel:", @"viewDidDisappear:"], @[])) { %init(CCAG23_SBUIPowerDownViewController); gCCAEnabledHookGroups++; }
+        if (CCAHookTargetAvailable(@"CCUIControlCenterPositionProvider", @[@"regenerateRectsWithOrderedIdentifiers:orderedSizes:"], @[])) { %init(CCAG24_CCUIControlCenterPositionProvider); gCCAEnabledHookGroups++; }
         CCALog(@"%lu top-level hook groups enabled", (unsigned long)gCCAEnabledHookGroups);
         gOverlayControllers = [NSHashTable weakObjectsHashTable];
         gCCANativeLayoutRects = [NSMutableDictionary dictionary];
